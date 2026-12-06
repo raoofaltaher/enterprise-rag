@@ -1,0 +1,10 @@
+vendor/
+data/
+models/
+.env
+.env.*
+!.env.example
+results/runs/
+.venv/
+__pycache__/
+*.new.yaml

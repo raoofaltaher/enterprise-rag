@@ -1,0 +1,456 @@
+name: enterprise-rag-showcase
+
+x-common-env: &common-env
+  DISABLE_TELEMETRY: "true"
+  LOG_LEVEL: info
+  LOG_ONYX_MODEL_INTERACTIONS: "False"
+
+x-backend-env: &backend-env
+  FILE_STORE_BACKEND: s3
+  INDEXING_MODEL_SERVER_HOST: indexing_model_server
+  INTERNAL_URL: http://api_server:8080
+  MCP_SERVER_ENABLED: "true"
+  MODEL_SERVER_HOST: inference_model_server
+  OPENSEARCH_ADMIN_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD:?OPENSEARCH_ADMIN_PASSWORD must be set in .env}
+  OPENSEARCH_HOST: opensearch
+  POSTGRES_HOST: relational_db
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+  POSTGRES_USER: postgres
+  REDIS_HOST: cache
+  S3_AWS_ACCESS_KEY_ID: ${S3_AWS_ACCESS_KEY_ID:?S3_AWS_ACCESS_KEY_ID must be set in .env}
+  S3_AWS_SECRET_ACCESS_KEY: ${S3_AWS_SECRET_ACCESS_KEY:?S3_AWS_SECRET_ACCESS_KEY must be set in .env}
+  S3_ENDPOINT_URL: http://object-store:8333
+  S3_FILE_STORE_BUCKET_NAME: onyx-file-store-bucket
+  USE_IAM_AUTH: "false"
+  USER_AUTH_SECRET: ${USER_AUTH_SECRET:?USER_AUTH_SECRET must be set in .env}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-file: "6"
+    max-size: 50m
+
+x-gpu: &gpu
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          count: 1
+          capabilities:
+            - gpu
+
+services:
+  api_server:
+    image: onyxdotapp/onyx-backend:v5.1.4@sha256:1209d2fca609bde11008b58ced5f43c17c4071a938e4c2119224b97a29bc90c0
+    restart: unless-stopped
+    command: |
+      /bin/sh -c "alembic upgrade head && echo \"Starting Onyx Api Server\" && uvicorn onyx.main:app --host 0.0.0.0 --port 8080"
+    depends_on:
+      cache:
+        condition: service_started
+        required: true
+      inference_model_server:
+        condition: service_started
+        required: true
+      object-store:
+        condition: service_healthy
+        required: false
+      opensearch:
+        condition: service_started
+        required: true
+      relational_db:
+        condition: service_started
+        required: true
+    environment:
+      <<: [*common-env, *backend-env]
+      AUTH_TYPE: basic
+      ENABLE_CRAFT: "false"
+      S3_LEGACY_ENDPOINT_URL: ""
+    extra_hosts:
+    - host.docker.internal:host-gateway
+    volumes:
+    - api_server_logs:/var/log/onyx
+    - file-system:/app/file-system
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://localhost:8080/health')
+      interval: 30s
+      timeout: 20s
+      retries: 3
+      start_period: 600s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 1792m
+  background:
+    image: onyxdotapp/onyx-backend:v5.1.4@sha256:1209d2fca609bde11008b58ced5f43c17c4071a938e4c2119224b97a29bc90c0
+    restart: unless-stopped
+    command: |
+      /bin/sh -c " if [ -f /etc/ssl/certs/custom-ca.crt ]; then
+        update-ca-certificates;
+      fi && /app/scripts/supervisord_entrypoint.sh"
+    depends_on:
+      cache:
+        condition: service_started
+        required: true
+      indexing_model_server:
+        condition: service_started
+        required: true
+      inference_model_server:
+        condition: service_started
+        required: true
+      object-store:
+        condition: service_healthy
+        required: false
+      opensearch:
+        condition: service_started
+        required: true
+      relational_db:
+        condition: service_started
+        required: true
+    environment:
+      <<: [*common-env, *backend-env]
+      API_SERVER_HOST: api_server
+      API_SERVER_PROTOCOL: http
+      DISCORD_BOT_INVOKE_CHAR: "!"
+      DISCORD_BOT_TOKEN: ""
+      ENABLE_CRAFT: "false"
+      S3_LEGACY_ENDPOINT_URL: ""
+    extra_hosts:
+    - host.docker.internal:host-gateway
+    volumes:
+    - background_logs:/var/log/onyx
+    - file-system:/app/file-system
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 3840m
+  cache:
+    image: docker.io/library/redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    restart: unless-stopped
+    command: redis-server --save "" --appendonly no
+    tmpfs:
+    - /data
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128m
+  indexing_model_server:
+    image: onyxdotapp/onyx-model-server:v5.1.4@sha256:5e0367c1f314d12aaf5d65ef51f715bf63e9b4123a3725106bdafee869f25d51
+    restart: unless-stopped
+    environment:
+      <<: [*common-env]
+      INDEXING_ONLY: "True"
+    volumes:
+    - indexing_huggingface_model_cache:/app/.cache/huggingface
+    - indexing_model_server_logs:/var/log/onyx
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://localhost:9000/api/health')
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 600s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 2304m
+  inference_model_server:
+    image: onyxdotapp/onyx-model-server:v5.1.4@sha256:5e0367c1f314d12aaf5d65ef51f715bf63e9b4123a3725106bdafee869f25d51
+    restart: unless-stopped
+    environment:
+      <<: [*common-env]
+    volumes:
+    - model_cache_huggingface:/app/.cache/huggingface
+    - inference_model_server_logs:/var/log/onyx
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://localhost:9000/api/health')
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 600s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 2g
+  mcp_server:
+    image: onyxdotapp/onyx-backend:v5.1.4@sha256:1209d2fca609bde11008b58ced5f43c17c4071a938e4c2119224b97a29bc90c0
+    restart: unless-stopped
+    command: |
+      /bin/sh -c "if [ \"$${MCP_SERVER_ENABLED:-true}\" != \"True\" ] && [ \"$${MCP_SERVER_ENABLED:-true}\" != \"true\" ]; then
+        echo 'MCP server is disabled (MCP_SERVER_ENABLED=false), idling...';
+        exec sleep infinity;
+      else
+        exec python -m onyx.mcp_server_main;
+      fi"
+    depends_on:
+      cache:
+        condition: service_started
+        required: true
+      relational_db:
+        condition: service_started
+        required: true
+    environment:
+      <<: [*common-env, *backend-env]
+      API_SERVER_HOST: api_server
+      API_SERVER_PROTOCOL: http
+      MCP_SERVER_CORS_ORIGINS: ""
+      MCP_SERVER_PORT: "8090"
+    extra_hosts:
+    - host.docker.internal:host-gateway
+    volumes:
+    - mcp_server_logs:/var/log/onyx
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 512m
+  nginx:
+    image: docker.io/library/nginx:1.30.7-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3
+    restart: unless-stopped
+    command: |
+      /bin/sh -c "rm -f /etc/nginx/conf.d/default.conf && cp -a /nginx-templates/. /etc/nginx/conf.d/ && sed 's/\r$//' /etc/nginx/conf.d/run-nginx.sh > /tmp/run-nginx.sh && chmod +x /tmp/run-nginx.sh && /tmp/run-nginx.sh app.conf.template"
+    depends_on:
+      api_server:
+        condition: service_healthy
+        required: true
+      mcp_server:
+        condition: service_started
+        required: true
+      web_server:
+        condition: service_healthy
+        required: true
+    environment:
+      DOMAIN: localhost
+      MCP_SERVER_ENABLED: "true"
+      NGINX_PROXY_CONNECT_TIMEOUT: "300"
+      NGINX_PROXY_READ_TIMEOUT: "300"
+      NGINX_PROXY_SEND_TIMEOUT: "300"
+    ports:
+    - 127.0.0.1:3700:80
+    volumes:
+    - ./deploy/nginx:/nginx-templates:ro
+    healthcheck:
+      test:
+      - CMD
+      - wget
+      - --quiet
+      - --tries=1
+      - --spider
+      - http://127.0.0.1/nginx-health
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128m
+  object-store:
+    image: docker.io/chrislusf/seaweedfs:4.47@sha256:ce9e796f1fe6f06968f4c04bdaf8f678dad9c8acdfef3d244133d71bfa6bf882
+    restart: unless-stopped
+    command:
+    - |
+      /entrypoint.sh server -s3 -ip=127.0.0.1 -ip.bind=127.0.0.1 -s3.ip.bind=0.0.0.0 &
+      pid=$$!
+      trap 'kill -TERM $$pid; wait $$pid' TERM INT
+      until echo 'fs.configure -locationPrefix=/buckets/ -fsync -apply' | weed shell -master=127.0.0.1:9333 >/dev/null 2>&1; do
+        kill -0 $$pid 2>/dev/null || exit 1
+        sleep 1
+      done
+      touch /tmp/fsync-configured
+      wait $$pid
+    entrypoint:
+    - /bin/sh
+    - -c
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_AWS_ACCESS_KEY_ID:?S3_AWS_ACCESS_KEY_ID must be set in .env}
+      AWS_SECRET_ACCESS_KEY: ${S3_AWS_SECRET_ACCESS_KEY:?S3_AWS_SECRET_ACCESS_KEY must be set in .env}
+      WEED_FILER_OPTIONS_MAX_FILE_NAME_LENGTH: "1024"
+      WEED_MASTER_VOLUME_GROWTH_COPY_1: '1'
+    volumes:
+    - object_store_data:/data
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - test -f /tmp/fsync-configured && wget -q -O /dev/null http://127.0.0.1:8333/healthz
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256m
+  opensearch:
+    image: docker.io/opensearchproject/opensearch:3.10.1@sha256:02358b2be62b268a404a54581184d027ac0dfa8f875be15fe4c4fa3f8884f464
+    restart: unless-stopped
+    environment:
+      OPENSEARCH_INITIAL_ADMIN_PASSWORD: ${OPENSEARCH_ADMIN_PASSWORD:?OPENSEARCH_ADMIN_PASSWORD must be set in .env}
+      OPENSEARCH_JAVA_OPTS: -Xms2g -Xmx2g
+      bootstrap.memory_lock: "true"
+      discovery.type: single-node
+    volumes:
+    - opensearch-data:/usr/share/opensearch/data
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 4g
+  relational_db:
+    image: docker.io/library/postgres:15.2-alpine@sha256:d9c304353c031b21e9a7e33dc4781e272a9fa802a2ab9703fe4199d72ba1422c
+    restart: unless-stopped
+    command: -c 'max_connections=250'
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_USER: postgres
+    volumes:
+    - db_volume:/var/lib/postgresql/data
+    shm_size: 1g
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - pg_isready -U postgres
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 768m
+  web_server:
+    image: onyxdotapp/onyx-web-server:v5.1.4@sha256:4d301e446056a0a78907438d7aeae60a82050882f24ddbd8cda7788e79d98fb3
+    restart: unless-stopped
+    depends_on:
+      api_server:
+        condition: service_started
+        required: true
+    environment:
+      <<: [*common-env]
+      INTERNAL_URL: http://api_server:8080
+    healthcheck:
+      test:
+      - CMD
+      - node
+      - -e
+      - 'require(''http'').get(''http://127.0.0.1:3000/'', (r) => process.exit(r.statusCode < 500 ? 0 : 1)).on(''error'', () => process.exit(1))'
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 512m
+  tei-gpu:
+    profiles: [gpu]
+    image: ${TEI_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:120-1.10@sha256:ec89838cb0ecbbd7ae791c6229dbe126d9e28c314dbecabaef04d07c9a6c75fd}
+    command:
+      - --model-id
+      - BAAI/bge-reranker-v2-m3
+      - --revision
+      - 953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e
+      - --max-client-batch-size
+      - "64"
+    ports:
+      - 127.0.0.1:8081:80
+    volumes:
+      - tei_cache:/data
+    logging: *default-logging
+    deploy: *gpu
+  tei-cpu:
+    profiles: [cpu]
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.10@sha256:f0a4bb206b9d4877746b5b9f638e138fe683eeb9787c14d541a12c993b562d86
+    command:
+      - --model-id
+      - BAAI/bge-reranker-v2-m3
+      - --revision
+      - 953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e
+      - --max-client-batch-size
+      - "64"
+      - --max-batch-tokens
+      - "2048"
+    environment:
+      MKL_NUM_THREADS: "4"
+      OMP_NUM_THREADS: "4"
+      RAYON_NUM_THREADS: "4"
+    ports:
+      - 127.0.0.1:8082:80
+    volumes:
+      - tei_cache:/data
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: 4g
+  llama-server:
+    profiles: [local-llm]
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda-b12888@sha256:4e6f259ed676341a95570fec504ca9d7402ae3fd265c3470afe7f7261112d0bb
+    command:
+      - -m
+      - /models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+      - --alias
+      - qwen3-4b-instruct-2507
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - -c
+      - "16384"
+      - -ngl
+      - "999"
+    ports:
+      - 127.0.0.1:8083:8080
+    volumes:
+      - ./models:/models:ro
+    logging: *default-logging
+    deploy: *gpu
+
+volumes:
+  api_server_logs:
+  background_logs:
+  db_volume:
+  file-system:
+  indexing_huggingface_model_cache:
+  indexing_model_server_logs:
+  inference_model_server_logs:
+  mcp_server_logs:
+  model_cache_huggingface:
+  object_store_data:
+  opensearch-data:
+  tei_cache:
