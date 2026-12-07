@@ -86,6 +86,26 @@ def test_onyx_error_retried_once():
     assert not records[0].failed
 
 
+def test_successful_retry_records_first_attempt_time(monkeypatch):
+    from ers.eval import runner
+
+    readings = iter([5.0, 7.0])
+    monkeypatch.setattr(runner, "perf_counter", lambda: next(readings), raising=False)
+    pipeline = FakePipeline([OnyxError("temporary")])
+    result = run_setup(pipeline, replace(get_setup("S1"), warmup=0), questions(1), runs=1)[0]
+    assert result.attempts == 2
+    assert result.timings_ms == {"onyx": 2002.0, "rerank": 3.0, "total": 2006.0}
+
+
+def test_empty_rerank_result_is_a_successful_zero_hit():
+    empty = SearchResult([], [], False, False, None, {"onyx": 1.0, "rerank": 0.0, "total": 2.0})
+    result = run_setup(
+        FakePipeline([empty]), replace(get_setup("S2"), warmup=0), questions(1), runs=1
+    )[0]
+    assert not result.failed and not result.reranked
+    assert result.document_ids == []
+
+
 def test_auth_error_stops_even_during_warmup():
     pipeline = FakePipeline([OnyxAuthError("unauthorized")])
     with pytest.raises(OnyxAuthError, match="unauthorized"):

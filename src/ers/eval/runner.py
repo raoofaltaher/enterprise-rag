@@ -1,7 +1,8 @@
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from time import perf_counter
 from typing import Self
 
 from ers._files import write_text_atomically
@@ -27,6 +28,7 @@ class QueryRecord:
     error: str | None
     failed: bool
     timings_ms: dict[str, float]
+    attempts: int = 1
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False, allow_nan=False)
@@ -53,24 +55,46 @@ def require_expected_llm(
         )
 
 
-def _search(pipeline: Pipeline, setup: Setup, query: str) -> SearchResult | OnyxError:
+def _search(pipeline: Pipeline, setup: Setup, query: str) -> tuple[SearchResult | OnyxError, int]:
+    started = perf_counter()
+    retry_ms = 0.0
     last_error: OnyxError
-    for _ in range(2):
+    for attempt in (1, 2):
         try:
-            return pipeline.search(query, setup, TOP_K)
+            result = pipeline.search(query, setup, TOP_K)
         except OnyxAuthError:
             raise
         except OnyxError as error:
             last_error = error
-    return last_error
+            if attempt == 1:
+                retry_ms = (perf_counter() - started) * 1000
+            continue
+        if attempt == 2:
+            timings = dict(result.timings_ms)
+            timings["onyx"] += retry_ms
+            timings["total"] += retry_ms
+            result = replace(result, timings_ms=timings)
+        return result, attempt
+    return last_error, 2
 
 
 def _record(
-    setup: Setup, run: int, question_id: str, outcome: SearchResult | OnyxError
+    setup: Setup, run: int, question_id: str, outcome: SearchResult | OnyxError, attempts: int
 ) -> QueryRecord:
     if isinstance(outcome, OnyxError):
         return QueryRecord(
-            setup.name, run, question_id, [], [], False, False, None, str(outcome), True, {}
+            setup.name,
+            run,
+            question_id,
+            [],
+            [],
+            False,
+            False,
+            None,
+            str(outcome),
+            True,
+            {},
+            attempts,
         )
 
     sections = (
@@ -85,6 +109,7 @@ def _record(
         setup.reranker is not Reranker.NONE
         and not outcome.reranked
         and not outcome.selection_failed
+        and (bool(outcome.sections) or outcome.message is not None)
     )
     return QueryRecord(
         setup=setup.name,
@@ -98,6 +123,7 @@ def _record(
         error=None,
         failed=reranker_failed,
         timings_ms=dict(outcome.timings_ms),
+        attempts=attempts,
     )
 
 
@@ -119,8 +145,8 @@ def run_setup(
     total = run_count * len(questions)
     for run in range(1, run_count + 1):
         for question in questions:
-            outcome = _search(pipeline, setup, question.question)
-            records.append(_record(setup, run, question.question_id, outcome))
+            outcome, attempts = _search(pipeline, setup, question.question)
+            records.append(_record(setup, run, question.question_id, outcome, attempts))
             if on_progress is not None:
                 on_progress(len(records), total)
     return records
