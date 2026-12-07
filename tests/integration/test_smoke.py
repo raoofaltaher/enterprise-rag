@@ -69,6 +69,7 @@ def local_models(onyx_admin):
         yield
     finally:
         onyx_admin.use_models(HAIKU)
+        assert onyx_admin.active_models() == (HAIKU.model_name, HAIKU.model_name)
 
 
 def test_load_skips_first_twenty_indexed_documents(pipeline, parquet_path):
@@ -110,6 +111,22 @@ def test_local_retrieval_setup(pipeline, question, setup, local_models):
     assert_ranked(pipeline, question, setup)
 
 
+def test_onyx_advertises_reachable_oauth_urls(settings):
+    origin = settings.onyx_url.rstrip("/").removesuffix("/api")
+    authorization_server = f"{origin}/api/oauth-provider"
+    with httpx2.Client(base_url=origin, trust_env=False) as client:
+        resource = client.get("/.well-known/oauth-protected-resource/mcp")
+        resource.raise_for_status()
+        server = client.get("/.well-known/oauth-authorization-server")
+        server.raise_for_status()
+    assert resource.json()["resource"].rstrip("/") == f"{origin}/mcp"
+    assert resource.json()["authorization_servers"] == [authorization_server]
+    metadata = server.json()
+    assert metadata["issuer"] == authorization_server
+    assert metadata["authorization_endpoint"] == f"{authorization_server}/authorize"
+    assert metadata["token_endpoint"] == f"{authorization_server}/token"
+
+
 @pytest.mark.anyio
 async def test_rest_and_mcp_return_the_same_reranked_sections(question):
     request = {"query": question.question, "top_k": 5}
@@ -125,6 +142,7 @@ async def test_rest_and_mcp_return_the_same_reranked_sections(question):
     assert tool is not None
     assert rest["reranked"] and tool["reranked"]
     assert len(rest["results"]) == 5
-    assert [row["document_id"] for row in rest["results"]] == [
-        row["document_id"] for row in tool["results"]
+    assert rest["message"] is None and tool["message"] is None
+    assert tool["results"] == [
+        {**row, "score": pytest.approx(row["score"])} for row in rest["results"]
     ]
