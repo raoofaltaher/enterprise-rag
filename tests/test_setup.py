@@ -79,3 +79,43 @@ def test_setup_order(tmp_path, monkeypatch):
 
     assert run_setup(tmp_path, ["gpu"], True, runner, bootstrapper, fetch_code, fetch_model) == 0
     assert calls == ["config", "model", "compose", "bootstrap"]
+
+
+def test_service_profile_starts_after_bootstrap(tmp_path, monkeypatch):
+    (tmp_path / "compose.yaml").write_bytes(Path("compose.yaml").read_bytes())
+    (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=example-key\n")
+    (tmp_path / "vendor/EnterpriseRAG-Bench").mkdir(parents=True)
+    monkeypatch.setattr("ers.stack.verify_bench_code", lambda path: None)
+    compose = ["docker", "compose", "--file", "compose.yaml", "--env-file", ".env"]
+    calls = []
+
+    def runner(command, *, cwd, check, **kwargs):
+        assert cwd == tmp_path
+        assert check
+        calls.append(command)
+        return CompletedProcess(command, 0, stdout=json.dumps(load_compose(cwd / "compose.yaml")))
+
+    def bootstrapper(path):
+        assert path == tmp_path / ".env"
+        calls.append("bootstrap")
+        return []
+
+    assert run_setup(tmp_path, ["gpu", "service"], False, runner, bootstrapper) == 0
+    assert calls == [
+        [*compose, "--profile", "gpu", "--profile", "service", "config", "--format", "json"],
+        [*compose, "--profile", "gpu", "up", "-d", "--wait"],
+        "bootstrap",
+        [
+            *compose,
+            "--profile",
+            "gpu",
+            "--profile",
+            "service",
+            "up",
+            "-d",
+            "--build",
+            "--wait",
+            "ers-api",
+            "ers-mcp",
+        ],
+    ]

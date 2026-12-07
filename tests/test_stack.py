@@ -1,6 +1,8 @@
 import re
 from pathlib import Path
 
+import pytest
+
 from ers.stack import (
     ENV_DEFAULTS,
     LOCAL_SECRETS,
@@ -96,3 +98,35 @@ def test_parse_memory():
 
 def test_repository_compose_passes():
     assert compose_problems(load_compose(Path("compose.yaml"))) == []
+
+
+@pytest.mark.parametrize(("service", "port"), [("ers-api", 8100), ("ers-mcp", 8101)])
+def test_service_containers_get_only_the_token(service, port):
+    compose = load_compose(Path("compose.yaml"))
+    config = compose["services"][service]
+    assert config["profiles"] == ["service"]
+    assert config["ports"] == [f"127.0.0.1:{port}:{port}"]
+    assert config["environment"] == {
+        "ONYX_URL": "http://api_server:8080",
+        "ONYX_PAT": "${ONYX_PAT:-}",
+        "TEI_URL": "http://tei-gpu:80",
+        "TEI_CPU_URL": "http://tei-cpu:80",
+    }
+    assert not any(
+        key in str(config) for key in (*LOCAL_SECRETS, "ANTHROPIC_API_KEY", "ONYX_ADMIN_PASSWORD")
+    )
+    assert compose_problems(compose) == []
+
+
+@pytest.mark.parametrize(
+    ("service", "key"),
+    [
+        ("ers-api", "ANTHROPIC_API_KEY"),
+        ("ers-mcp", "ONYX_ADMIN_PASSWORD"),
+        ("nginx", "ONYX_PAT"),
+    ],
+)
+def test_compose_rejects_misplaced_service_credentials(service, key):
+    doc = load_compose(Path("compose.yaml"))
+    doc["services"][service]["environment"]["MISPLACED"] = "${" + key + "}"
+    assert any(service in problem and key in problem for problem in compose_problems(doc))

@@ -39,6 +39,25 @@ x-gpu: &gpu
           capabilities:
             - gpu
 
+x-ers-service: &ers-service
+  profiles: [service]
+  build: .
+  image: ${ERS_IMAGE:-enterprise-rag:local}
+  environment:
+    ONYX_URL: http://api_server:8080
+    ONYX_PAT: ${ONYX_PAT:-}
+    TEI_URL: http://tei-gpu:80
+    TEI_CPU_URL: http://tei-cpu:80
+  logging: *default-logging
+  depends_on:
+    api_server:
+      condition: service_healthy
+  deploy:
+    resources:
+      limits:
+        cpus: "0.5"
+        memory: 512m
+
 services:
   api_server:
     image: onyxdotapp/onyx-backend:v5.1.4@sha256:1209d2fca609bde11008b58ced5f43c17c4071a938e4c2119224b97a29bc90c0
@@ -376,6 +395,24 @@ services:
         limits:
           cpus: "0.25"
           memory: 512m
+  ers-api:
+    <<: *ers-service
+    command: ["serve", "--host", "0.0.0.0", "--port", "8100"]
+    ports: ["127.0.0.1:8100:8100"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8100), 2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  ers-mcp:
+    <<: *ers-service
+    command: ["mcp", "--host", "0.0.0.0", "--port", "8101"]
+    ports: ["127.0.0.1:8101:8101"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8101), 2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
   tei-gpu:
     profiles: [gpu]
     image: ${TEI_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:120-1.10@sha256:ec89838cb0ecbbd7ae791c6229dbe126d9e28c314dbecabaef04d07c9a6c75fd}
