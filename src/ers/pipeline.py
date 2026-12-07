@@ -1,6 +1,7 @@
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from typing import Self
 
 from ers.onyx_client import OnyxClient, OnyxSection
 from ers.setups import Reranker, Setup
@@ -79,6 +80,17 @@ class Pipeline:
         self.onyx = onyx
         self.rerankers = rerankers
         self._clock = clock
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self.onyx.close()
+        for reranker in self.rerankers.values():
+            reranker.close()
 
     def search(self, query: str, setup: Setup, top_k: int = 10) -> SearchResult:
         started = self._clock()
