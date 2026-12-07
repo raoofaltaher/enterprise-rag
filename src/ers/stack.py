@@ -1,12 +1,17 @@
 import re
 import secrets
 import string
-from collections.abc import Mapping
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 import yaml
+from huggingface_hub import hf_hub_download
+
+from ers.bench.dataset import BENCH_DIR, fetch_bench_code
+from ers.onyx_admin import bootstrap
 
 PLACEHOLDER = "change-me"
 LOCAL_SECRETS = (
@@ -101,7 +106,7 @@ def parse_memory(text: str) -> int:
 def load_compose(path: Path) -> dict:
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict):
-        raise ValueError("Compose must contain a YAML mapping")
+        raise TypeError("Compose must contain a YAML mapping")
     return doc
 
 
@@ -144,3 +149,78 @@ def compose_problems(doc: Mapping[str, Any]) -> list[str]:
     if memory > ONYX_MAX_MEMORY_BYTES:
         problems.append(f"{names}: total memory limit exceeds 16 GiB")
     return problems
+
+
+LLAMA_MODEL_REPO = "unsloth/Qwen3-4B-Instruct-2507-GGUF"
+LLAMA_MODEL_FILE = "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+LLAMA_MODEL_REVISION = "a06e946bb6b655725eafa393f4a9745d460374c9"
+
+
+def compose_up_command(profiles: Sequence[str]) -> list[str]:
+    flags = [arg for profile in profiles for arg in ("--profile", profile)]
+    return ["docker", "compose", *flags, "up", "-d", "--wait"]
+
+
+def fetch_local_model(models_dir: Path = Path("models")) -> Path:
+    return Path(
+        hf_hub_download(
+            LLAMA_MODEL_REPO, LLAMA_MODEL_FILE, revision=LLAMA_MODEL_REVISION, local_dir=models_dir
+        )
+    )
+
+
+def run_setup(
+    root: Path,
+    profiles: Sequence[str],
+    local_llm: bool,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    bootstrapper: Callable[[Path], list[str]] = bootstrap,
+    fetch_code: Callable[[], Path] = fetch_bench_code,
+    fetch_model: Callable[[], Path] = fetch_local_model,
+) -> int:
+    env_path = root / ".env"
+    print("Prepare local secrets", flush=True)
+    for key in ensure_local_secrets(env_path):
+        print(f"  Wrote {key}")
+
+    print("Check Anthropic configuration", flush=True)
+    if not read_env_file(env_path).get("ANTHROPIC_API_KEY"):
+        print("ANTHROPIC_API_KEY is empty in .env; add it and run ers setup again")
+        return 2
+
+    print("Check Compose policy", flush=True)
+    try:
+        problems = compose_problems(load_compose(root / "compose.yaml"))
+    except (OSError, TypeError, ValueError, yaml.YAMLError):
+        print("Could not read compose.yaml")
+        return 1
+    if problems:
+        print("\n".join(problems))
+        return 1
+
+    print("Check benchmark checkout", flush=True)
+    bench_path = root / BENCH_DIR
+    if not bench_path.exists():
+        if fetch_code is fetch_bench_code:
+            fetch_bench_code(bench_path)
+        else:
+            fetch_code()
+
+    active_profiles = list(profiles)
+    if local_llm:
+        print("Check local model", flush=True)
+        models_dir = root / "models"
+        if not (models_dir / LLAMA_MODEL_FILE).is_file():
+            if fetch_model is fetch_local_model:
+                fetch_local_model(models_dir)
+            else:
+                fetch_model()
+        if "local-llm" not in active_profiles:
+            active_profiles.append("local-llm")
+
+    print("Start Compose services", flush=True)
+    runner(compose_up_command(active_profiles), cwd=root, check=True)
+    print("Configure Onyx", flush=True)
+    for line in bootstrapper(env_path):
+        print(f"  {line}")
+    return 0
