@@ -56,7 +56,7 @@ def _section(row: dict, rank: int) -> OnyxSection:
     title = row.get("title")
     link = row.get("link")
     score = row.get("score")
-    if not isinstance(doc_id, str) or not isinstance(content, str):
+    if not isinstance(doc_id, str) or not doc_id.strip() or not isinstance(content, str):
         raise TypeError
     if any(
         value is not None and not isinstance(value, str) for value in (semantic_title, title, link)
@@ -73,7 +73,7 @@ class OnyxClient:
     ):
         self._base = base_url.rstrip("/")
         self._token = token
-        self._http = http if http is not None else httpx2.Client()
+        self._http = http if http is not None else httpx2.Client(trust_env=False)
         self._owns_client = http is None
         self._timeout_s = timeout_s
 

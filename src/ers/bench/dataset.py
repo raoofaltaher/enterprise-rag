@@ -178,6 +178,15 @@ def verify_bench_code(target: Path) -> None:
         raise ValueError(f"Modified benchmark files at {target}")
     if diff.returncode != 0:
         raise ValueError(f"Cannot verify benchmark files at {target}")
+    extras = subprocess.run(
+        ["git", "-C", str(target), "ls-files", "--others", "--exclude=__pycache__/", "--", *paths],
+        capture_output=True,
+        check=False,
+    )
+    if extras.returncode != 0:
+        raise ValueError(f"Cannot verify benchmark files at {target}")
+    if extras.stdout.strip():
+        raise ValueError(f"Unexpected benchmark files at {target}")
 
 
 def fetch_bench_code(target: Path = BENCH_DIR) -> Path:
