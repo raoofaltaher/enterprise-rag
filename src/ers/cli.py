@@ -3,6 +3,7 @@ import os
 import random
 import subprocess
 import sys
+from io import TextIOWrapper
 from pathlib import Path
 
 from ers.bench.dataset import (
@@ -132,6 +133,8 @@ def _search(args: argparse.Namespace) -> int:
         result = client.search(
             args.query, run_query_expansion=False, num_docs_fed_to_llm_selection=None
         )
+    if isinstance(sys.stdout, TextIOWrapper) and not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding="utf-8")
     for section in result.sections[:10]:
         print(f"{section.onyx_rank}\t{section.document_id}\t{section.score}\t{section.title}")
     return 0
