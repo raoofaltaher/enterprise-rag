@@ -25,7 +25,7 @@ def test_setup_names_in_order():
         ("S2", False, None, Reranker.GPU, OnyxLlm.NONE, 0),
         ("S2-cpu", False, None, Reranker.CPU, OnyxLlm.NONE, 0),
         ("S3", True, None, Reranker.NONE, OnyxLlm.HAIKU, 1),
-        ("S4", False, 20, Reranker.NONE, OnyxLlm.HAIKU, 1),
+        ("S4", True, None, Reranker.GPU, OnyxLlm.HAIKU, 1),
         ("S5", True, 20, Reranker.NONE, OnyxLlm.HAIKU, 2),
         ("S6", True, 20, Reranker.GPU, OnyxLlm.HAIKU, 2),
         ("S5-local", True, 20, Reranker.NONE, OnyxLlm.LOCAL, 2),
