@@ -109,6 +109,18 @@ def test_verdict_counts_each_threshold_at_equality():
     assert verdict.ci_low == pytest.approx(-0.05)
 
 
+def test_verdict_quality_boundary_uses_float_safe_equality():
+    assert hypothesis_verdict([0.5035], [0.53], 500, 1000).confirmed
+    assert not hypothesis_verdict([0.503499], [0.53], 500, 1000).confirmed
+
+
+def test_disjoint_pairs_keep_independent_ratios_visible():
+    verdict = hypothesis_verdict([], [], 500, 1000, ndcg_means=(0.75, 0.5))
+    assert not verdict.confirmed
+    assert (verdict.ndcg_ratio, verdict.latency_ratio, verdict.paired_questions) == (1.5, 0.5, 0)
+    assert math.isnan(verdict.ci_low)
+
+
 def test_verdict_cannot_confirm_with_no_comparable_data():
     verdict = hypothesis_verdict([], [], 0, 0)
     assert not verdict.confirmed

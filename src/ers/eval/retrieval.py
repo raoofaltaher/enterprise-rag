@@ -82,6 +82,7 @@ class Verdict:
     ci_high: float
     latency_ratio: float
     reasons: list[str]
+    paired_questions: int = 0
 
 
 def hypothesis_verdict(
@@ -92,24 +93,36 @@ def hypothesis_verdict(
     *,
     ndcg_means: tuple[float | None, float | None] | None = None,
 ) -> Verdict:
-    if not s2_ndcg and not s5_ndcg:
-        return Verdict(
-            False, math.nan, math.nan, math.nan, math.nan, ["No paired S2 and S5 results"]
-        )
-
-    ci_low, ci_high = paired_bootstrap_ci(s2_ndcg, s5_ndcg)
-    s2_mean, s5_mean = ndcg_means if ndcg_means is not None else (fmean(s2_ndcg), fmean(s5_ndcg))
-    ndcg_ratio = s2_mean / s5_mean if s2_mean is not None and s5_mean and s5_mean > 0 else math.nan
-    latency_ratio = s2_p50_ms / s5_p50_ms if s5_p50_ms > 0 else math.nan
     reasons = []
+    if s2_ndcg or s5_ndcg:
+        ci_low, ci_high = paired_bootstrap_ci(s2_ndcg, s5_ndcg)
+    else:
+        ci_low = ci_high = math.nan
+        reasons.append("No paired S2 and S5 results")
+    if ndcg_means is not None:
+        s2_mean, s5_mean = ndcg_means
+    elif s2_ndcg:
+        s2_mean, s5_mean = fmean(s2_ndcg), fmean(s5_ndcg)
+    else:
+        s2_mean = s5_mean = None
+    ndcg_ratio = (
+        s2_mean / s5_mean
+        if s2_mean is not None and s5_mean is not None and s5_mean > 0
+        else math.nan
+    )
+    latency_ratio = s2_p50_ms / s5_p50_ms if s5_p50_ms > 0 else math.nan
     if not math.isfinite(ndcg_ratio):
         reasons.append("The nDCG@10 ratio is undefined")
-    elif ndcg_ratio < NDCG_RATIO_MIN:
+    elif ndcg_ratio < NDCG_RATIO_MIN and not math.isclose(
+        ndcg_ratio, NDCG_RATIO_MIN, rel_tol=0, abs_tol=1e-12
+    ):
         reasons.append(f"S2 mean nDCG@10 is below {NDCG_RATIO_MIN:.0%} of S5")
     if ci_low < CI_LOW_MIN and not math.isclose(ci_low, CI_LOW_MIN, rel_tol=0, abs_tol=1e-12):
         reasons.append(f"The paired nDCG@10 interval starts below {CI_LOW_MIN}")
     if not math.isfinite(latency_ratio):
         reasons.append("The p50 latency ratio is undefined")
-    elif latency_ratio > LATENCY_RATIO_MAX:
+    elif latency_ratio > LATENCY_RATIO_MAX and not math.isclose(
+        latency_ratio, LATENCY_RATIO_MAX, rel_tol=0, abs_tol=1e-12
+    ):
         reasons.append(f"S2 p50 latency exceeds {LATENCY_RATIO_MAX:.0%} of S5")
-    return Verdict(not reasons, ndcg_ratio, ci_low, ci_high, latency_ratio, reasons)
+    return Verdict(not reasons, ndcg_ratio, ci_low, ci_high, latency_ratio, reasons, len(s2_ndcg))
