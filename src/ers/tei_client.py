@@ -30,7 +30,7 @@ class TeiClient:
                 json={"query": query, "texts": list(texts), "truncate": True},
                 timeout=self._timeout_s,
             )
-        except httpx2.RequestError as error:
+        except (httpx2.RequestError, httpx2.InvalidURL) as error:
             raise TeiError(f"TEI request failed: {type(error).__name__}") from None
         if not response.is_success:
             raise TeiError(f"TEI rerank returned HTTP {response.status_code}")

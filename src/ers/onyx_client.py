@@ -96,7 +96,7 @@ class OnyxClient:
                 timeout=self._timeout_s,
                 **kwargs,
             )
-        except httpx2.RequestError as error:
+        except (httpx2.RequestError, httpx2.InvalidURL) as error:
             raise OnyxError(f"{method} {path}: {type(error).__name__}") from None
         status = response.status_code
         if status in (401, 403):
