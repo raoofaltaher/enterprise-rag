@@ -44,6 +44,25 @@ class OnyxAuthError(OnyxError):
     pass
 
 
+def _string_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _section(row: dict, rank: int) -> OnyxSection:
+    doc_id = row["document_id"]
+    content = row["content"]
+    if not isinstance(doc_id, str) or not isinstance(content, str):
+        raise TypeError
+    return OnyxSection(
+        document_id=doc_id,
+        title=row.get("semantic_identifier") or row.get("title") or "",
+        link=row.get("link"),
+        content=content,
+        score=row.get("score"),
+        onyx_rank=rank,
+    )
+
+
 class OnyxClient:
     def __init__(
         self, base_url: str, token: str, http: httpx2.Client | None = None, timeout_s: float = 120.0
@@ -112,28 +131,20 @@ class OnyxClient:
                 if self._token:
                     message = message.replace(self._token, "[redacted]")
                 raise OnyxError(f"Onyx search: {message}", response.status_code)
-            sections = [
-                OnyxSection(
-                    document_id=doc["document_id"],
-                    title=doc.get("semantic_identifier") or doc.get("title") or "",
-                    link=doc.get("link"),
-                    content=doc.get("content") or "",
-                    score=doc.get("score"),
-                    onyx_rank=rank,
-                )
-                for rank, doc in enumerate(body.get("search_docs") or [], 1)
-            ]
-            return OnyxSearchResponse(
-                sections,
-                body.get("llm_selected_doc_ids"),
-                body.get("all_executed_queries") or [],
-                elapsed_ms,
-            )
+            rows = body["search_docs"]
+            selected = body.get("llm_selected_doc_ids")
+            queries = body.get("all_executed_queries") or []
+            if not isinstance(rows, list) or not _string_list(queries):
+                raise TypeError
+            if selected is not None and not _string_list(selected):
+                raise TypeError
+            sections = [_section(row, rank) for rank, row in enumerate(rows, 1)]
+            return OnyxSearchResponse(sections, selected, queries, elapsed_ms)
         except (AttributeError, KeyError, TypeError, ValueError):
             raise OnyxError("Invalid Onyx search response", response.status_code) from None
 
     def ingest(self, doc: IngestDocument) -> None:
-        self._request(
+        response = self._request(
             "POST",
             _INGESTION,
             json={
@@ -146,6 +157,15 @@ class OnyxClient:
                 }
             },
         )
+
+        try:
+            body = response.json()
+        except ValueError:
+            raise OnyxError("Invalid Onyx ingestion response", response.status_code) from None
+        if not isinstance(body, dict) or body.get("error") is not None:
+            raise OnyxError("Onyx ingestion did not confirm success", response.status_code)
+        if body.get("document_id") != doc.id:
+            raise OnyxError(f"Onyx ingestion did not confirm {doc.id}", response.status_code)
 
     def list_ingested_ids(self) -> set[str]:
         response = self._request("GET", _INGESTION)

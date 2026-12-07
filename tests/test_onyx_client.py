@@ -121,7 +121,7 @@ def test_ingest_payload():
                 "metadata": {"bench_source_type": "confluence"},
             }
         }
-        return httpx2.Response(200)
+        return httpx2.Response(200, json={"document_id": "dsid_1"})
 
     with client_for(handle) as client:
         client.ingest(IngestDocument("dsid_1", "T", "body", link, "confluence"))
@@ -145,3 +145,36 @@ def test_delete_document():
 
     with client_for(handle) as client:
         client.delete("dsid_1")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"search_docs": None},
+        {"search_docs": {"document_id": "a"}},
+        {"search_docs": [{"document_id": "a"}]},
+    ],
+)
+def test_search_rejects_invalid_sections(body):
+    with (
+        client_for(lambda _: httpx2.Response(200, json=body)) as client,
+        pytest.raises(OnyxError, match="Invalid Onyx search response"),
+    ):
+        search(client)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"document_id": "wrong"},
+        {"document_id": "correct", "error": "rejected"},
+    ],
+)
+def test_ingest_requires_the_document_acknowledgment(body):
+    with (
+        client_for(lambda _: httpx2.Response(200, json=body)) as client,
+        pytest.raises(OnyxError, match="Onyx ingestion"),
+    ):
+        client.ingest(IngestDocument("correct", "T", "body", "http://example.test", "confluence"))
