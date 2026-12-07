@@ -36,6 +36,11 @@ class SetupSummary:
     questions: int
     runs: int = 0
     attempted: int = 0
+    scored: int = 0
+    scored_failed: int = 0
+    unscored_failed: int = 0
+    questions_without_scores: int = 0
+    retried: int = 0
 
 
 def _mean_and_range(values: Sequence[float]) -> tuple[float | None, float | None, float | None]:
@@ -50,9 +55,11 @@ def summarize_setup(
     successful = [record for record in records if not record.failed]
     recall: dict[int, list[float]] = defaultdict(list)
     ndcg: dict[int, list[float]] = defaultdict(list)
+    scored_questions = set()
     for record in successful:
         relevant = expected.get(record.question_id)
         if relevant:
+            scored_questions.add(record.question_id)
             recall[record.run].append(recall_at_k(record.document_ids, relevant))
             ndcg[record.run].append(ndcg_at_k(record.document_ids, relevant))
 
@@ -61,6 +68,8 @@ def summarize_setup(
     timings = [record.timings_ms for record in successful if record.timings_ms]
     totals = [timing["total"] for timing in timings]
     overhead = [timing["total"] - timing["onyx"] - timing["rerank"] for timing in timings]
+    failed = len(records) - len(successful)
+    scored_failed = sum(record.failed and record.question_id in expected for record in records)
 
     return SetupSummary(
         setup=setup.name,
@@ -77,11 +86,16 @@ def summarize_setup(
         p50_rerank_ms=percentile([timing["rerank"] for timing in timings], 50),
         p50_overhead_ms=percentile(overhead, 50),
         llm_calls=setup.onyx_llm_calls,
-        failed=len(records) - len(successful),
+        failed=failed,
         selection_failed=sum(record.selection_failed for record in records),
         questions=len(expected),
         runs=len({record.run for record in records}),
         attempted=len(records),
+        scored=sum(len(run) for run in ndcg.values()),
+        scored_failed=scored_failed,
+        unscored_failed=failed - scored_failed,
+        questions_without_scores=len(expected) - len(scored_questions),
+        retried=sum(record.attempts > 1 for record in records),
     )
 
 
@@ -180,14 +194,33 @@ def render_retrieval_markdown(
     lines.extend(
         [
             "",
+            "## Scoring coverage",
+            "",
+            (
+                "| Setup | Scored | Scored failures | Answer-only failures | "
+                "Questions without scores | Retried queries |"
+            ),
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for summary in summaries:
+        lines.append(
+            f"| {summary.setup} | {summary.scored} | {summary.scored_failed} | "
+            f"{summary.unscored_failed} | {summary.questions_without_scores} | {summary.retried} |"
+        )
+
+    lines.extend(
+        [
+            "",
             "## Verdict",
             "",
             f"Hypothesis: {'confirmed' if verdict.confirmed else 'not confirmed'}",
             "",
             (
-                f"S2/S5 nDCG ratio {_number(verdict.ndcg_ratio)}. The paired 95% interval is "
-                f"[{_number(verdict.ci_low)}, {_number(verdict.ci_high)}]. "
-                f"The S2/S5 p50 latency ratio is {_number(verdict.latency_ratio)}."
+                f"S2/S5 nDCG ratio {_number(verdict.ndcg_ratio)}. The paired 95% interval for "
+                f"S2 minus S5 nDCG is [{_number(verdict.ci_low)}, {_number(verdict.ci_high)}] "
+                f"using {verdict.paired_questions} of {manifest.get('retrieval_questions', 'n/a')} "
+                f"retrieval questions. The S2/S5 p50 latency ratio is {_number(verdict.latency_ratio)}."
             ),
         ]
     )
@@ -218,6 +251,28 @@ def write_setups_csv(path: Path, summaries: Sequence[SetupSummary]) -> None:
     )
     writer.writeheader()
     writer.writerows(asdict(summary) for summary in summaries)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomically(path, buffer.getvalue())
+
+
+def write_query_scores(
+    path: Path, records: Mapping[str, Sequence[QueryRecord]], expected: Mapping[str, set[str]]
+) -> None:
+    buffer = StringIO(newline="")
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(("setup", "run", "question_id", "recall_at_10", "ndcg_at_10", "failed"))
+    for setup, rows in records.items():
+        for record in rows:
+            relevant = expected.get(record.question_id)
+            scores = (
+                (
+                    recall_at_k(record.document_ids, relevant),
+                    ndcg_at_k(record.document_ids, relevant),
+                )
+                if relevant and not record.failed
+                else (None, None)
+            )
+            writer.writerow((setup, record.run, record.question_id, *scores, record.failed))
     path.parent.mkdir(parents=True, exist_ok=True)
     write_text_atomically(path, buffer.getvalue())
 

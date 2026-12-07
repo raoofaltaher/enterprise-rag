@@ -6,6 +6,7 @@ from ers.eval.report import (
     summarize_setup,
     verdict_from_records,
     write_manifest,
+    write_query_scores,
     write_setups_csv,
 )
 from ers.eval.resources import ResourceSummary
@@ -114,6 +115,39 @@ def test_verdict_pairs_same_questions_and_uses_report_quality():
     assert verdict.ndcg_ratio == 2.0
     assert not verdict.confirmed
     assert verdict.latency_ratio == 1.0
+
+
+def test_report_discloses_missing_scored_questions_and_pair_count(tmp_path):
+    records = [
+        record("S2"),
+        record("S2", run=2),
+        record("S2", question_id="absent", failed=True),
+        record("S2", run=2, question_id="absent", failed=True),
+        record("S2", question_id="answer-only", failed=True),
+    ]
+    expected = EXPECTED | {"absent": {"x"}}
+    summary = summarize_setup(get_setup("S2"), records, expected)
+    assert (summary.scored, summary.scored_failed, summary.unscored_failed) == (2, 2, 1)
+    assert summary.questions_without_scores == 1
+    output = render_retrieval_markdown(
+        [summary],
+        {},
+        Verdict(False, 1.0, 0.0, 0.0, 1.0, [], paired_questions=1),
+        {"corpus_size": 2, "retrieval_questions": 2},
+    )
+    assert "S2 minus S5" in output and "1 of 2" in output
+    assert "| S2 | 2 | 2 | 1 | 1 |" in output
+    path = tmp_path / "query-scores.csv"
+    write_query_scores(path, {"S2": records}, expected)
+    with path.open(encoding="utf-8", newline="") as file:
+        rows = list(csv.DictReader(file))
+    assert [(row["question_id"], row["ndcg_at_10"]) for row in rows] == [
+        ("q", "1.0"),
+        ("q", "1.0"),
+        ("absent", ""),
+        ("absent", ""),
+        ("answer-only", ""),
+    ]
 
 
 def test_csv_leaves_unavailable_metrics_empty(tmp_path):
