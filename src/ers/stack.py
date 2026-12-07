@@ -200,13 +200,15 @@ def run_setup(
         print(f"  Wrote {key}")
 
     print("Check Anthropic configuration", flush=True)
-    if not read_env_file(env_path).get("ANTHROPIC_API_KEY"):
+    settings = read_env_file(env_path)
+    if not settings.get("ANTHROPIC_API_KEY"):
         print("ANTHROPIC_API_KEY is empty in .env; add it and run ers setup again")
         return 2
 
     print("Check Compose policy", flush=True)
     try:
-        problems = compose_problems(load_compose(root / "compose.yaml"))
+        raw_compose = load_compose(root / "compose.yaml")
+        problems = compose_problems(raw_compose)
     except (OSError, TypeError, ValueError, yaml.YAMLError):
         print("Could not read compose.yaml")
         return 1
@@ -214,9 +216,22 @@ def run_setup(
         print("\n".join(problems))
         return 1
 
-    active_profiles = list(dict.fromkeys(profiles))
-    if local_llm and "local-llm" not in active_profiles:
-        active_profiles.append("local-llm")
+    implicit = os.environ.get("COMPOSE_PROFILES", settings.get("COMPOSE_PROFILES", ""))
+    requested = list(profiles) or [
+        profile.strip() for profile in implicit.split(",") if profile.strip()
+    ]
+    if "*" in requested:
+        requested = [
+            profile
+            for service in raw_compose["services"].values()
+            for profile in service.get("profiles", ())
+        ]
+    if local_llm:
+        requested.append("local-llm")
+    active_profiles = list(dict.fromkeys(requested))
+
+    compose_env = {key: value for key, value in os.environ.items() if key not in _SECRET_NAMES}
+    compose_env["COMPOSE_PROFILES"] = ""
     compose = ["docker", "compose", "--file", "compose.yaml", "--env-file", ".env"]
     selected = [*compose, *compose_up_command(active_profiles)[2:-3]]
     try:
@@ -226,6 +241,7 @@ def run_setup(
             check=True,
             capture_output=True,
             text=True,
+            env=compose_env,
         )
         problems = compose_problems(json.loads(rendered.stdout))
     except (OSError, TypeError, ValueError, subprocess.CalledProcessError):
@@ -245,7 +261,7 @@ def run_setup(
         else:
             fetch_code()
 
-    if local_llm:
+    if "local-llm" in active_profiles:
         print("Check local model", flush=True)
         models_dir = root / "models"
         if not (models_dir / LLAMA_MODEL_FILE).is_file():
@@ -256,7 +272,9 @@ def run_setup(
 
     print("Start Onyx and optional model services", flush=True)
     base_profiles = [profile for profile in active_profiles if profile != "service"]
-    runner([*compose, *compose_up_command(base_profiles)[2:]], cwd=root, check=True)
+    runner(
+        [*compose, *compose_up_command(base_profiles)[2:]], cwd=root, check=True, env=compose_env
+    )
 
     print("Configure Onyx", flush=True)
     for line in bootstrapper(env_path):
@@ -268,5 +286,6 @@ def run_setup(
             [*selected, "up", "-d", "--build", "--wait", "ers-api", "ers-mcp"],
             cwd=root,
             check=True,
+            env=compose_env,
         )
     return 0
