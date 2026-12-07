@@ -1,3 +1,4 @@
+import math
 import time
 from dataclasses import dataclass
 from urllib.parse import quote
@@ -51,16 +52,19 @@ def _string_list(value: object) -> bool:
 def _section(row: dict, rank: int) -> OnyxSection:
     doc_id = row["document_id"]
     content = row["content"]
+    semantic_title = row.get("semantic_identifier")
+    title = row.get("title")
+    link = row.get("link")
+    score = row.get("score")
     if not isinstance(doc_id, str) or not isinstance(content, str):
         raise TypeError
-    return OnyxSection(
-        document_id=doc_id,
-        title=row.get("semantic_identifier") or row.get("title") or "",
-        link=row.get("link"),
-        content=content,
-        score=row.get("score"),
-        onyx_rank=rank,
-    )
+    if any(
+        value is not None and not isinstance(value, str) for value in (semantic_title, title, link)
+    ):
+        raise TypeError
+    if score is not None and (type(score) not in (int, float) or not math.isfinite(score)):
+        raise TypeError
+    return OnyxSection(doc_id, semantic_title or title or "", link, content, score, rank)
 
 
 class OnyxClient:
@@ -133,14 +137,16 @@ class OnyxClient:
                 raise OnyxError(f"Onyx search: {message}", response.status_code)
             rows = body["search_docs"]
             selected = body.get("llm_selected_doc_ids")
-            queries = body.get("all_executed_queries") or []
+            queries = body.get("all_executed_queries")
+            if queries is None:
+                queries = []
             if not isinstance(rows, list) or not _string_list(queries):
                 raise TypeError
             if selected is not None and not _string_list(selected):
                 raise TypeError
             sections = [_section(row, rank) for rank, row in enumerate(rows, 1)]
             return OnyxSearchResponse(sections, selected, queries, elapsed_ms)
-        except (AttributeError, KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
             raise OnyxError("Invalid Onyx search response", response.status_code) from None
 
     def ingest(self, doc: IngestDocument) -> None:

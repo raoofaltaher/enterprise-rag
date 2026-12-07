@@ -178,3 +178,22 @@ def test_ingest_requires_the_document_acknowledgment(body):
         pytest.raises(OnyxError, match="Onyx ingestion"),
     ):
         client.ingest(IngestDocument("correct", "T", "body", "http://example.test", "confluence"))
+
+
+@pytest.mark.parametrize("field", [{"semantic_identifier": 1}, {"link": []}, {"score": False}])
+def test_search_rejects_invalid_section_field_types(field):
+    item = {"document_id": "a", "content": "body", **field}
+    with (
+        client_for(lambda _: httpx2.Response(200, json={"search_docs": [item]})) as client,
+        pytest.raises(OnyxError, match="Invalid Onyx search response"),
+    ):
+        search(client)
+
+
+def test_search_rejects_false_query_metadata():
+    body = {"search_docs": [], "all_executed_queries": False}
+    with (
+        client_for(lambda _: httpx2.Response(200, json=body)) as client,
+        pytest.raises(OnyxError, match="Invalid Onyx search response"),
+    ):
+        search(client)
