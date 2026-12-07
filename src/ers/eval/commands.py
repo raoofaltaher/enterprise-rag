@@ -1,0 +1,305 @@
+import hashlib
+import json
+import subprocess
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
+
+from ers._files import write_text_atomically
+from ers.bench.dataset import (
+    BENCH_COMMIT,
+    BENCH_DATASET_REVISION,
+    BENCH_DIR,
+    CORPUS_FILE,
+    CORPUS_SEED,
+    CORPUS_SIZE,
+    SLICE_SOURCES,
+    BenchQuestion,
+    answer_questions,
+    build_corpus,
+    doc_ids_by_source,
+    fetch_bench_files,
+    read_corpus_ids,
+    read_questions,
+    retrieval_questions,
+    verify_bench_code,
+)
+from ers.config import Settings
+from ers.eval.report import (
+    render_retrieval_markdown,
+    summarize_setup,
+    verdict_from_records,
+    write_manifest,
+    write_setups_csv,
+)
+from ers.eval.resources import ResourceSampler, ResourceSummary, oom_killed_containers
+from ers.eval.runner import (
+    QueryRecord,
+    WrongModelError,
+    read_records,
+    require_expected_llm,
+    run_setup,
+    write_records,
+)
+from ers.onyx_admin import HAIKU, LOCAL, LOCAL_MODEL, OnyxAdmin
+from ers.pipeline import Pipeline
+from ers.setups import SETUPS, OnyxLlm, Reranker, Setup, get_setup
+from ers.stack import load_compose
+
+PROJECT = "enterprise-rag-showcase"
+
+
+def _container(service: str) -> str:
+    return f"{PROJECT}-{service}-1"
+
+
+@dataclass(frozen=True)
+class EvaluationQuestions:
+    retrieval: list[BenchQuestion]
+    for_answers: list[BenchQuestion]
+    corpus_ids: frozenset[str]
+
+    def for_setup(self, setup: Setup) -> list[BenchQuestion]:
+        return self.for_answers if setup.answer_run else self.retrieval
+
+
+def load_evaluation_questions(settings: Settings) -> EvaluationQuestions:
+    verify_bench_code(BENCH_DIR)
+    questions = read_questions(BENCH_DIR / "questions.jsonl")
+    if len({question.question_id for question in questions}) != len(questions):
+        raise ValueError("The benchmark contains duplicate question IDs")
+    by_source = doc_ids_by_source(fetch_bench_files(settings.data_dir))
+    slice_ids = set().union(*(by_source[source] for source in SLICE_SOURCES))
+    retrieval = retrieval_questions(questions, slice_ids, SLICE_SOURCES)
+    required = {doc_id for question in retrieval for doc_id in question.expected_doc_ids}
+    corpus = read_corpus_ids(CORPUS_FILE)
+    if not retrieval or corpus != build_corpus(slice_ids, required, CORPUS_SIZE, CORPUS_SEED):
+        raise ValueError(
+            "The manifest does not match the registered benchmark corpus. Run ers corpus."
+        )
+    return EvaluationQuestions(retrieval, answer_questions(questions, retrieval), frozenset(corpus))
+
+
+def _compose_services() -> dict:
+    return load_compose(Path("compose.yaml"))["services"]
+
+
+def collect_run_metadata(evaluation: EvaluationQuestions, setups: Sequence[Setup]) -> dict:
+    rerankers = sorted(
+        {setup.reranker.value for setup in setups if setup.reranker is not Reranker.NONE}
+    )
+    names = [_container("api_server"), *(_container(f"tei-{kind}") for kind in rerankers)]
+    rendered = subprocess.run(
+        ["docker", "inspect", "--format", "{{json .Config.Image}}", *names],
+        check=True,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=20,
+    ).stdout
+    onyx_image, *tei_images = [json.loads(line) for line in rendered.splitlines()]
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], check=True, capture_output=True, encoding="utf-8", timeout=10
+    ).stdout.strip()
+    command = _compose_services()["tei-gpu"]["command"]
+    return {
+        "onyx_tag": onyx_image.split("@", 1)[0].rsplit(":", 1)[-1],
+        "onyx_image": onyx_image,
+        "tei_images": dict(zip(rerankers, tei_images, strict=True)),
+        "reranker_revision": command[command.index("--revision") + 1],
+        "bench_commit": BENCH_COMMIT,
+        "dataset_revision": BENCH_DATASET_REVISION,
+        "slice_sources": list(SLICE_SOURCES),
+        "corpus_size": len(evaluation.corpus_ids),
+        "corpus_seed": CORPUS_SEED,
+        "retrieval_questions": len(evaluation.retrieval),
+        "answer_questions": len(evaluation.for_answers),
+        "onyx_llm": HAIKU.model_name,
+        "local_model": LOCAL_MODEL,
+        "run_date": datetime.now(UTC).date().isoformat(),
+        "repo_commit": commit,
+    }
+
+
+def _write_setup(
+    path: Path,
+    records: Sequence[QueryRecord],
+    resources: dict[str, ResourceSummary],
+    manifest: dict,
+) -> None:
+    write_records(path, records)
+    write_manifest(
+        path.with_suffix(".meta.json"),
+        {
+            "records_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "resources": {
+                name: asdict(summary)
+                for name, summary in resources.items()
+                if name.startswith(f"{PROJECT}-")
+            },
+            "manifest": manifest,
+        },
+    )
+
+
+def _restore_haiku(admin: OnyxAdmin) -> None:
+    admin.use_models(HAIKU)
+    require_expected_llm(get_setup("S3"), *admin.active_models(), LOCAL_MODEL)
+
+
+def _announce_progress(setup: Setup, completed: int, total: int) -> None:
+    if setup.reranker is Reranker.CPU or completed == total or completed % 25 == 0:
+        print(f"{setup.name}: {completed}/{total} measured queries", flush=True)
+
+
+def run_retrieval(
+    settings: Settings,
+    setup_names: Sequence[str],
+    runs: int | None,
+    admin: OnyxAdmin,
+    pipeline: Pipeline,
+    sampler_factory: Callable[[], ResourceSampler] = ResourceSampler,
+    oom_check: Callable[[Sequence[str]], list[str]] = oom_killed_containers,
+) -> int:
+    setups = [get_setup(name) for name in setup_names]
+    if not setups or len(set(setup_names)) != len(setup_names) or (runs is not None and runs < 1):
+        raise ValueError("Select distinct setups and a positive run count")
+    evaluation = load_evaluation_questions(settings)
+    current = pipeline.onyx.list_ingested_ids()
+    if current != evaluation.corpus_ids:
+        raise ValueError(
+            f"Onyx does not match the benchmark corpus. "
+            f"{len(evaluation.corpus_ids - current)} missing, {len(current - evaluation.corpus_ids)} extra."
+        )
+    manifest = collect_run_metadata(evaluation, setups)
+    containers = [
+        _container(name)
+        for name, config in _compose_services().items()
+        if not config.get("profiles")
+    ]
+    local_active = False
+    try:
+        try:
+            for setup in setups:
+                if setup.onyx_llm is OnyxLlm.LOCAL and not local_active:
+                    local_active = True
+                    admin.use_models(LOCAL)
+                if setup.onyx_llm is OnyxLlm.HAIKU and local_active:
+                    _restore_haiku(admin)
+                    local_active = False
+                if setup.onyx_llm is not OnyxLlm.NONE:
+                    require_expected_llm(setup, *admin.active_models(), LOCAL_MODEL)
+
+                questions = evaluation.for_setup(setup)
+                run_count = setup.runs if runs is None else runs
+                print(
+                    f"{setup.name}: {len(questions)} questions, {run_count} measured runs",
+                    flush=True,
+                )
+                with sampler_factory() as sampler:
+                    records = run_setup(
+                        pipeline,
+                        setup,
+                        questions,
+                        runs=runs,
+                        on_progress=partial(_announce_progress, setup),
+                    )
+                killed = oom_check(containers)
+                if killed:
+                    print(f"Docker reported an out-of-memory kill: {', '.join(killed)}", flush=True)
+                    return 1
+                path = settings.results_dir / "runs" / f"{setup.name}.jsonl"
+                _write_setup(path, records, sampler.summary(), manifest)
+                print(f"{setup.name}: saved {len(records)} results to {path}", flush=True)
+        finally:
+            if local_active:
+                _restore_haiku(admin)
+    except WrongModelError as error:
+        print(error, flush=True)
+        return 1
+    return 0
+
+
+def _read_setup(
+    path: Path, setup: Setup, expected_questions: Sequence[BenchQuestion]
+) -> tuple[list[QueryRecord], dict[str, ResourceSummary], dict]:
+    meta_path = path.with_suffix(".meta.json")
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    if metadata["records_sha256"] != hashlib.sha256(path.read_bytes()).hexdigest():
+        raise ValueError(f"Saved results and metadata differ for {setup.name}. Rerun that setup.")
+    records = read_records(path)
+    ids = {question.question_id for question in expected_questions}
+    runs = {record.run for record in records}
+    keys = {(record.run, record.question_id) for record in records}
+    expected_keys = {(run, question_id) for run in range(1, len(runs) + 1) for question_id in ids}
+    if (
+        not runs
+        or keys != expected_keys
+        or len(records) != len(keys)
+        or any(record.setup != setup.name for record in records)
+    ):
+        raise ValueError(f"Saved results are incomplete or invalid for {setup.name}")
+    resources = {name: ResourceSummary(**row) for name, row in metadata["resources"].items()}
+    return records, resources, metadata["manifest"]
+
+
+def _combined_manifest(manifests: dict[str, dict], runs_per_setup: dict[str, int]) -> dict:
+    first = next(iter(manifests.values()))
+    shared = {
+        key: value
+        for key, value in first.items()
+        if key not in {"tei_images", "run_date", "repo_commit"}
+    }
+    images = {}
+    for setup, manifest in manifests.items():
+        if any(manifest.get(key) != value for key, value in shared.items()):
+            raise ValueError(f"Saved benchmark inputs do not match for {setup}")
+        for device, image in manifest["tei_images"].items():
+            if device in images and images[device] != image:
+                raise ValueError(f"Saved TEI {device} images do not match for {setup}")
+            images[device] = image
+    revisions = {name: item["repo_commit"] for name, item in manifests.items()}
+    dates = {name: item["run_date"] for name, item in manifests.items()}
+    return {
+        **shared,
+        "tei_images": images,
+        "run_date": max(dates.values()),
+        "repo_commit": next(iter(revisions.values()))
+        if len(set(revisions.values())) == 1
+        else "mixed",
+        "setup_revisions": revisions,
+        "setup_run_dates": dates,
+        "runs_per_setup": runs_per_setup,
+    }
+
+
+def run_report(settings: Settings) -> int:
+    evaluation = load_evaluation_questions(settings)
+    expected = {
+        question.question_id: set(question.expected_doc_ids) for question in evaluation.retrieval
+    }
+    records = {}
+    resources = {}
+    manifests = {}
+    summaries = {}
+    for setup in SETUPS:
+        path = settings.results_dir / "runs" / f"{setup.name}.jsonl"
+        if path.exists():
+            rows, resource_summary, manifest = _read_setup(path, setup, evaluation.for_setup(setup))
+            records[setup.name] = rows
+            resources[setup.name] = resource_summary
+            manifests[setup.name] = manifest
+            summaries[setup.name] = summarize_setup(setup, rows, expected)
+    if not summaries:
+        raise ValueError("No retrieval runs found. Run ers eval retrieval first.")
+    manifest = _combined_manifest(
+        manifests, {name: summary.runs for name, summary in summaries.items()}
+    )
+    verdict = verdict_from_records(records, summaries, expected)
+    table = render_retrieval_markdown(list(summaries.values()), resources, verdict, manifest)
+    write_text_atomically(settings.results_dir / "retrieval.md", table)
+    write_setups_csv(settings.results_dir / "setups.csv", list(summaries.values()))
+    write_manifest(settings.results_dir / "run-manifest.json", manifest)
+    print(f"Saved the retrieval report for {len(summaries)} setups in {settings.results_dir}")
+    return 0
