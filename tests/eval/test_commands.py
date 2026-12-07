@@ -273,6 +273,28 @@ def test_report_from_two_independent_runs(settings):
     manifest = json.loads((settings.results_dir / "run-manifest.json").read_text(encoding="utf-8"))
     assert manifest["repo_commit"] == "revision"
     assert manifest["runs_per_setup"] == {"S2": 3, "S5": 3}
+    assert set(manifest["setup_results_sha256"]) == {"S2", "S5"}
+    assert manifest["report_repo_commit"]
+    assert (settings.results_dir / "runs" / "query-scores.csv").is_file()
+
+
+def test_report_requires_the_original_benchmark_inputs(settings):
+    calls = []
+    assert run(settings, ["S2"], FakeAdmin(calls), FakePipeline(calls)) == 0
+    meta = settings.results_dir / "runs" / "S2.meta.json"
+    contents = json.loads(meta.read_text(encoding="utf-8"))
+    contents["manifest"]["questions_sha256"] = "different"
+    meta.write_text(json.dumps(contents), encoding="utf-8")
+    with pytest.raises(ValueError, match="benchmark inputs.*S2"):
+        run_report(settings)
+
+
+def test_report_identifies_missing_run_metadata(settings):
+    calls = []
+    assert run(settings, ["S2"], FakeAdmin(calls), FakePipeline(calls)) == 0
+    (settings.results_dir / "runs" / "S2.meta.json").unlink()
+    with pytest.raises(ValueError, match="metadata.*S2"):
+        run_report(settings)
 
 
 def test_report_rejects_stale_metadata_after_a_partial_write(settings):

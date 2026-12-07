@@ -33,6 +33,7 @@ from ers.eval.report import (
     summarize_setup,
     verdict_from_records,
     write_manifest,
+    write_query_scores,
     write_setups_csv,
 )
 from ers.eval.resources import (
@@ -45,7 +46,6 @@ from ers.eval.resources import (
 from ers.eval.runner import (
     QueryRecord,
     WrongModelError,
-    read_records,
     require_expected_llm,
     run_setup,
     write_records,
@@ -111,6 +111,12 @@ def _benchmark_provenance(evaluation: EvaluationQuestions) -> dict:
     }
 
 
+def _git_revision() -> str:
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], check=True, capture_output=True, encoding="utf-8", timeout=10
+    ).stdout.strip()
+
+
 def collect_run_metadata(
     evaluation: EvaluationQuestions, setups: Sequence[Setup], *, repo_commit: str | None = None
 ) -> dict:
@@ -133,16 +139,7 @@ def collect_run_metadata(
     ).stdout
     onyx, *tei = [json.loads(line) for line in rendered.splitlines()]
     onyx_image = onyx["image"]
-    commit = (
-        repo_commit
-        or subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            check=True,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=10,
-        ).stdout.strip()
-    )
+    commit = repo_commit or _git_revision()
     command = _compose_services()["tei-gpu"]["command"]
     revision = command[command.index("--revision") + 1]
     tei_images = {}
@@ -339,13 +336,36 @@ def run_retrieval(
 
 
 def _read_setup(
-    path: Path, setup: Setup, expected_questions: Sequence[BenchQuestion]
-) -> tuple[list[QueryRecord], dict[str, ResourceSummary], dict]:
+    path: Path, setup: Setup, expected_questions: Sequence[BenchQuestion], provenance: dict
+) -> tuple[list[QueryRecord], dict[str, ResourceSummary], dict, str]:
     meta_path = path.with_suffix(".meta.json")
-    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
-    if metadata["records_sha256"] != hashlib.sha256(path.read_bytes()).hexdigest():
+    try:
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        manifest = metadata["manifest"]
+        resources = {name: ResourceSummary(**row) for name, row in metadata["resources"].items()}
+        recorded_digest = metadata["records_sha256"]
+        if not isinstance(manifest["tei_images"], dict) or not all(
+            isinstance(manifest[key], str) for key in ("repo_commit", "run_date")
+        ):
+            raise TypeError
+    except (OSError, AttributeError, KeyError, TypeError, ValueError):
+        raise ValueError(
+            f"Could not read saved metadata for {setup.name}. Rerun that setup."
+        ) from None
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if recorded_digest != digest:
         raise ValueError(f"Saved results and metadata differ for {setup.name}. Rerun that setup.")
-    records = read_records(path)
+    if any(manifest.get(key) != value for key, value in provenance.items()):
+        raise ValueError(f"Saved benchmark inputs do not match for {setup.name}. Rerun that setup.")
+    try:
+        records = [
+            QueryRecord.from_json(line) for line in raw.decode("utf-8").split("\n") if line.strip()
+        ]
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"Could not read saved results for {setup.name}. Rerun that setup."
+        ) from None
     ids = {question.question_id for question in expected_questions}
     runs = {record.run for record in records}
     keys = {(record.run, record.question_id) for record in records}
@@ -357,8 +377,7 @@ def _read_setup(
         or any(record.setup != setup.name for record in records)
     ):
         raise ValueError(f"Saved results are incomplete or invalid for {setup.name}")
-    resources = {name: ResourceSummary(**row) for name, row in metadata["resources"].items()}
-    return records, resources, metadata["manifest"]
+    return records, resources, manifest, digest
 
 
 def _combined_manifest(manifests: dict[str, dict], runs_per_setup: dict[str, int]) -> dict:
@@ -399,24 +418,32 @@ def run_report(settings: Settings) -> int:
     records = {}
     resources = {}
     manifests = {}
+    digests = {}
     summaries = {}
+    provenance = _benchmark_provenance(evaluation)
     for setup in SETUPS:
         path = settings.results_dir / "runs" / f"{setup.name}.jsonl"
         if path.exists():
-            rows, resource_summary, manifest = _read_setup(path, setup, evaluation.for_setup(setup))
+            rows, resource_summary, manifest, digest = _read_setup(
+                path, setup, evaluation.for_setup(setup), provenance
+            )
             records[setup.name] = rows
             resources[setup.name] = resource_summary
             manifests[setup.name] = manifest
+            digests[setup.name] = digest
             summaries[setup.name] = summarize_setup(setup, rows, expected)
     if not summaries:
         raise ValueError("No retrieval runs found. Run ers eval retrieval first.")
     manifest = _combined_manifest(
         manifests, {name: summary.runs for name, summary in summaries.items()}
     )
+    manifest["setup_results_sha256"] = digests
+    manifest["report_repo_commit"] = _git_revision()
     verdict = verdict_from_records(records, summaries, expected)
     table = render_retrieval_markdown(list(summaries.values()), resources, verdict, manifest)
     write_text_atomically(settings.results_dir / "retrieval.md", table)
     write_setups_csv(settings.results_dir / "setups.csv", list(summaries.values()))
+    write_query_scores(settings.results_dir / "runs" / "query-scores.csv", records, expected)
     write_manifest(settings.results_dir / "run-manifest.json", manifest)
     print(f"Saved the retrieval report for {len(summaries)} setups in {settings.results_dir}")
     return 0
