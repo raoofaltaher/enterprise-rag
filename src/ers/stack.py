@@ -1,3 +1,5 @@
+import json
+import os
 import re
 import secrets
 import string
@@ -10,6 +12,7 @@ from typing import Any
 import yaml
 from huggingface_hub import hf_hub_download
 
+from ers._files import write_text_atomically
 from ers.bench.dataset import BENCH_DIR, fetch_bench_code
 from ers.onyx_admin import bootstrap
 
@@ -68,7 +71,7 @@ def set_env_value(path: Path, key: str, value: str) -> None:
         lines[matches[-1]] = assignment
     else:
         lines.append(assignment)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    write_text_atomically(path, "\n".join(lines) + "\n")
 
 
 def generate_secret(name: str) -> str:
@@ -92,6 +95,8 @@ def ensure_local_secrets(path: Path) -> list[str]:
     changes.update((key, value) for key, value in ENV_DEFAULTS.items() if not existing.get(key))
     for key, value in changes.items():
         set_env_value(path, key, value)
+    if not changes and path.exists() and os.name == "posix":
+        path.chmod(0o600)
     return list(changes)
 
 
@@ -123,7 +128,12 @@ def compose_problems(doc: Mapping[str, Any]) -> list[str]:
             problems.append(f"{name}: service must be a mapping")
             continue
         for port in service.get("ports", ()):
-            if not isinstance(port, str) or not port.startswith("127.0.0.1:"):
+            loopback = (
+                port.get("host_ip") == "127.0.0.1"
+                if isinstance(port, Mapping)
+                else isinstance(port, str) and port.startswith("127.0.0.1:")
+            )
+            if not loopback:
                 problems.append(f"{name}: port {port} must bind 127.0.0.1")
         if "image" in service and "build" not in service and "@sha256:" not in service["image"]:
             problems.append(f"{name}: image must be pinned by digest")
@@ -198,6 +208,27 @@ def run_setup(
         print("\n".join(problems))
         return 1
 
+    active_profiles = list(dict.fromkeys(profiles))
+    if local_llm and "local-llm" not in active_profiles:
+        active_profiles.append("local-llm")
+    up = compose_up_command(active_profiles)
+    compose = [*up[:2], "--file", "compose.yaml", "--env-file", ".env", *up[2:-3]]
+    try:
+        rendered = runner(
+            [*compose, "config", "--format", "json"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        problems = compose_problems(json.loads(rendered.stdout))
+    except (OSError, TypeError, ValueError, subprocess.CalledProcessError):
+        print("Could not render the selected Compose configuration")
+        return 1
+    if problems:
+        print("\n".join(problems))
+        return 1
+
     print("Check benchmark checkout", flush=True)
     bench_path = root / BENCH_DIR
     if not bench_path.exists():
@@ -206,7 +237,6 @@ def run_setup(
         else:
             fetch_code()
 
-    active_profiles = list(profiles)
     if local_llm:
         print("Check local model", flush=True)
         models_dir = root / "models"
@@ -215,11 +245,9 @@ def run_setup(
                 fetch_local_model(models_dir)
             else:
                 fetch_model()
-        if "local-llm" not in active_profiles:
-            active_profiles.append("local-llm")
 
     print("Start Compose services", flush=True)
-    runner(compose_up_command(active_profiles), cwd=root, check=True)
+    runner([*compose, *up[-3:]], cwd=root, check=True)
     print("Configure Onyx", flush=True)
     for line in bootstrapper(env_path):
         print(f"  {line}")

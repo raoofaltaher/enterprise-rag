@@ -1,7 +1,8 @@
+import json
 from pathlib import Path
 from subprocess import CompletedProcess
 
-from ers.stack import compose_up_command, run_setup
+from ers.stack import compose_up_command, load_compose, run_setup
 
 
 def test_compose_up_command():
@@ -55,10 +56,18 @@ def test_setup_order(tmp_path):
         calls.append("model")
         return tmp_path / "model"
 
-    def runner(command, *, cwd, check):
+    def runner(command, *, cwd, check, **kwargs):
         assert cwd == tmp_path
         assert check
-        assert command == compose_up_command(["gpu", "local-llm"])
+        compose = ["docker", "compose", "--file", "compose.yaml", "--env-file", ".env"]
+        compose.extend(["--profile", "gpu", "--profile", "local-llm"])
+        if command == [*compose, "config", "--format", "json"]:
+            assert kwargs == {"capture_output": True, "text": True}
+            calls.append("config")
+            return CompletedProcess(
+                command, 0, stdout=json.dumps(load_compose(tmp_path / "compose.yaml"))
+            )
+        assert command == [*compose, "up", "-d", "--wait"]
         calls.append("compose")
         return CompletedProcess(command, 0)
 
@@ -68,4 +77,4 @@ def test_setup_order(tmp_path):
         return ["Bootstrapped"]
 
     assert run_setup(tmp_path, ["gpu"], True, runner, bootstrapper, fetch_code, fetch_model) == 0
-    assert calls == ["model", "compose", "bootstrap"]
+    assert calls == ["config", "model", "compose", "bootstrap"]
