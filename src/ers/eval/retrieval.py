@@ -89,6 +89,8 @@ def hypothesis_verdict(
     s5_ndcg: Sequence[float],
     s2_p50_ms: float,
     s5_p50_ms: float,
+    *,
+    ndcg_means: tuple[float | None, float | None] | None = None,
 ) -> Verdict:
     if not s2_ndcg and not s5_ndcg:
         return Verdict(
@@ -96,8 +98,8 @@ def hypothesis_verdict(
         )
 
     ci_low, ci_high = paired_bootstrap_ci(s2_ndcg, s5_ndcg)
-    baseline_ndcg = fmean(s5_ndcg)
-    ndcg_ratio = fmean(s2_ndcg) / baseline_ndcg if baseline_ndcg > 0 else math.nan
+    s2_mean, s5_mean = ndcg_means if ndcg_means is not None else (fmean(s2_ndcg), fmean(s5_ndcg))
+    ndcg_ratio = s2_mean / s5_mean if s2_mean is not None and s5_mean and s5_mean > 0 else math.nan
     latency_ratio = s2_p50_ms / s5_p50_ms if s5_p50_ms > 0 else math.nan
     reasons = []
     if not math.isfinite(ndcg_ratio):
