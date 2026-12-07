@@ -77,7 +77,10 @@ class OnyxClient:
             raise OnyxError(f"{method} {path}: {type(error).__name__}") from None
         status = response.status_code
         if status in (401, 403):
-            raise OnyxAuthError(f"{method} {path}: HTTP {status}", status)
+            raise OnyxAuthError(
+                f"{method} {path}: HTTP {status}. Check the Onyx personal access token and its permissions.",
+                status,
+            )
         if not response.is_success and not (ignore_missing and status == 404):
             raise OnyxError(f"{method} {path}: HTTP {status}", status)
         return response
