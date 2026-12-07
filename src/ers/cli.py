@@ -18,6 +18,7 @@ from ers.bench.dataset import (
     read_documents,
     read_questions,
     retrieval_questions,
+    verify_bench_code,
     write_corpus_ids,
 )
 from ers.bench.loader import load_documents, prune_documents, wait_until_searchable
@@ -68,13 +69,21 @@ def _setup(args: argparse.Namespace) -> int:
     return run_setup(Path.cwd(), args.profile, args.local_llm)
 
 
-def _corpus(args: argparse.Namespace) -> int:
+def _slice_documents(parquet_path: Path) -> tuple[set[str], set[str]]:
+    verify_bench_code(BENCH_DIR)
     questions = read_questions(BENCH_DIR / "questions.jsonl")
-    path = fetch_bench_files(Path(os.environ.get("ERS_DATA_DIR") or "data"))
-    by_source = doc_ids_by_source(path)
+    by_source = doc_ids_by_source(parquet_path)
     slice_ids = set().union(*(by_source.get(source, set()) for source in SLICE_SOURCES))
     retrieval = retrieval_questions(questions, slice_ids, SLICE_SOURCES)
     required_ids = {doc_id for question in retrieval for doc_id in question.expected_doc_ids}
+    if not required_ids:
+        raise ValueError("The benchmark slice has no eligible retrieval questions")
+    return slice_ids, required_ids
+
+
+def _corpus(args: argparse.Namespace) -> int:
+    parquet_path = fetch_bench_files(Path(os.environ.get("ERS_DATA_DIR") or "data"))
+    slice_ids, required_ids = _slice_documents(parquet_path)
     ids = build_corpus(slice_ids, required_ids, args.size, args.seed)
     write_corpus_ids(CORPUS_FILE, ids)
     print(
@@ -90,7 +99,12 @@ def _load(args: argparse.Namespace) -> int:
     ids = set(corpus)
     if not corpus or "" in ids or len(ids) != len(corpus):
         raise ValueError("The corpus must contain unique, nonempty document IDs")
-    docs = read_documents(fetch_bench_files(settings.data_dir), SLICE_SOURCES, ids)
+    parquet_path = fetch_bench_files(settings.data_dir)
+    _, required_ids = _slice_documents(parquet_path)
+    omitted = required_ids - ids
+    if omitted:
+        raise ValueError(f"The corpus omits {len(omitted)} required document IDs")
+    docs = read_documents(parquet_path, SLICE_SOURCES, ids)
     missing_docs = sorted(ids - {doc.doc_id for doc in docs})
     if missing_docs:
         raise ValueError(f"Corpus IDs missing from the benchmark: {', '.join(missing_docs)}")
@@ -104,7 +118,11 @@ def _load(args: argparse.Namespace) -> int:
         report = load_documents(client, docs, args.concurrency)
         print(report, flush=True)
         missing = wait_until_searchable(client, sample)
+        indexed = client.list_ingested_ids()
     print(f"Missing searchable IDs: {missing}")
+    if indexed != ids:
+        print(f"Index mismatch: {len(ids - indexed)} missing, {len(indexed - ids)} unexpected")
+        return 1
     return int(bool(report.failed or report.skipped_empty or missing))
 
 
