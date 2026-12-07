@@ -92,6 +92,18 @@ def test_eval_rejects_invalid_setups(setups):
     assert error.value.code == 2
 
 
+def test_report_can_use_saved_results_without_onyx_credentials(monkeypatch):
+    monkeypatch.delenv("ONYX_URL", raising=False)
+    monkeypatch.delenv("ONYX_PAT", raising=False)
+
+    def run_report(settings):
+        assert settings.onyx_pat == ""
+        return 0
+
+    monkeypatch.setattr("ers.eval.commands.run_report", run_report)
+    assert main(["report"]) == 0
+
+
 def test_help_exits_zero(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["--help"])

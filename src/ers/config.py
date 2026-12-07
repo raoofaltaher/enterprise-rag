@@ -22,7 +22,10 @@ class Settings:
 
 
 def load_settings(
-    environ: Mapping[str, str] | None = None, require_anthropic: bool = False
+    environ: Mapping[str, str] | None = None,
+    require_anthropic: bool = False,
+    *,
+    require_onyx: bool = True,
 ) -> Settings:
     values = os.environ if environ is None else environ
 
@@ -33,8 +36,8 @@ def load_settings(
         return value
 
     return Settings(
-        onyx_url=require("ONYX_URL"),
-        onyx_pat=require("ONYX_PAT"),
+        onyx_url=require("ONYX_URL") if require_onyx else values.get("ONYX_URL", ""),
+        onyx_pat=require("ONYX_PAT") if require_onyx else values.get("ONYX_PAT", ""),
         tei_url=values.get("TEI_URL") or "http://127.0.0.1:8081",
         tei_cpu_url=values.get("TEI_CPU_URL") or "http://127.0.0.1:8082",
         anthropic_api_key=(

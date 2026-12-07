@@ -256,7 +256,7 @@ def _eval_retrieval(args: argparse.Namespace) -> int:
 def _report(_: argparse.Namespace) -> int:
     from ers.eval.commands import run_report
 
-    return run_report(load_settings())
+    return run_report(load_settings(require_onyx=False))
 
 
 def main(argv: list[str] | None = None) -> int:
