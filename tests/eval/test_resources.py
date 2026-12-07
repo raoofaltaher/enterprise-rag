@@ -4,8 +4,10 @@ from threading import Event
 import pytest
 
 from ers.eval.resources import (
+    ContainerState,
     ResourceSampler,
     ResourceSummary,
+    container_states,
     oom_killed_containers,
     parse_docker_stats_line,
 )
@@ -70,6 +72,12 @@ def test_sampler_reports_a_probe_failure():
         pass
     with pytest.raises(OSError, match="Docker unavailable"):
         sampler.summary()
+
+
+def test_container_state_includes_identity_and_restarts(monkeypatch):
+    rows = [{"id": "one", "restarts": 2, "oom_killed": False, "running": True}]
+    monkeypatch.setattr("ers.eval.resources._docker_output", lambda *args: json.dumps(rows[0]))
+    assert container_states(["api"]) == {"api": ContainerState("one", 2, False, True)}
 
 
 def test_oom_killed_containers():
