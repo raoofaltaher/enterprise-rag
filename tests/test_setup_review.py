@@ -12,7 +12,7 @@ def test_setup_rejects_unpinned_rendered_image(tmp_path, capsys):
     (tmp_path / "compose.yaml").write_bytes(Path("compose.yaml").read_bytes())
     (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=example-key\n")
 
-    def runner(command, *, cwd, check, capture_output, text):
+    def runner(command, *, cwd, check, capture_output, text, env):
         assert command[:6] == ["docker", "compose", "--file", "compose.yaml", "--env-file", ".env"]
         assert command[-3:] == ["config", "--format", "json"]
         assert cwd == tmp_path and check and capture_output and text
