@@ -1,6 +1,7 @@
 import hashlib
 import json
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -34,7 +35,13 @@ from ers.eval.report import (
     write_manifest,
     write_setups_csv,
 )
-from ers.eval.resources import ResourceSampler, ResourceSummary, oom_killed_containers
+from ers.eval.resources import (
+    ContainerState,
+    ResourceSampler,
+    ResourceSummary,
+    container_states,
+    oom_killed_containers,
+)
 from ers.eval.runner import (
     QueryRecord,
     WrongModelError,
@@ -43,7 +50,7 @@ from ers.eval.runner import (
     run_setup,
     write_records,
 )
-from ers.onyx_admin import HAIKU, LOCAL, LOCAL_MODEL, OnyxAdmin
+from ers.onyx_admin import HAIKU, LOCAL, LOCAL_MODEL, OnyxAdmin, OnyxAdminError
 from ers.pipeline import Pipeline
 from ers.setups import SETUPS, OnyxLlm, Reranker, Setup, get_setup
 from ers.stack import load_compose
@@ -86,35 +93,74 @@ def _compose_services() -> dict:
     return load_compose(Path("compose.yaml"))["services"]
 
 
-def collect_run_metadata(evaluation: EvaluationQuestions, setups: Sequence[Setup]) -> dict:
-    rerankers = sorted(
-        {setup.reranker.value for setup in setups if setup.reranker is not Reranker.NONE}
+def _benchmark_provenance(evaluation: EvaluationQuestions) -> dict:
+    corpus = "\n".join(sorted(evaluation.corpus_ids))
+    questions = json.dumps(
+        [asdict(question) for question in evaluation.for_answers], sort_keys=True
     )
-    names = [_container("api_server"), *(_container(f"tei-{kind}") for kind in rerankers)]
-    rendered = subprocess.run(
-        ["docker", "inspect", "--format", "{{json .Config.Image}}", *names],
-        check=True,
-        capture_output=True,
-        encoding="utf-8",
-        timeout=20,
-    ).stdout
-    onyx_image, *tei_images = [json.loads(line) for line in rendered.splitlines()]
-    commit = subprocess.run(
-        ["git", "rev-parse", "HEAD"], check=True, capture_output=True, encoding="utf-8", timeout=10
-    ).stdout.strip()
-    command = _compose_services()["tei-gpu"]["command"]
     return {
-        "onyx_tag": onyx_image.split("@", 1)[0].rsplit(":", 1)[-1],
-        "onyx_image": onyx_image,
-        "tei_images": dict(zip(rerankers, tei_images, strict=True)),
-        "reranker_revision": command[command.index("--revision") + 1],
         "bench_commit": BENCH_COMMIT,
         "dataset_revision": BENCH_DATASET_REVISION,
         "slice_sources": list(SLICE_SOURCES),
         "corpus_size": len(evaluation.corpus_ids),
         "corpus_seed": CORPUS_SEED,
+        "corpus_sha256": hashlib.sha256(corpus.encode("utf-8")).hexdigest(),
+        "questions_sha256": hashlib.sha256(questions.encode("utf-8")).hexdigest(),
         "retrieval_questions": len(evaluation.retrieval),
         "answer_questions": len(evaluation.for_answers),
+    }
+
+
+def collect_run_metadata(
+    evaluation: EvaluationQuestions, setups: Sequence[Setup], *, repo_commit: str | None = None
+) -> dict:
+    rerankers = sorted(
+        {setup.reranker.value for setup in setups if setup.reranker is not Reranker.NONE}
+    )
+    names = [_container("api_server"), *(_container(f"tei-{kind}") for kind in rerankers)]
+    rendered = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            "--format",
+            '{"image":{{json .Config.Image}},"cmd":{{json .Config.Cmd}}}',
+            *names,
+        ],
+        check=True,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=20,
+    ).stdout
+    onyx, *tei = [json.loads(line) for line in rendered.splitlines()]
+    onyx_image = onyx["image"]
+    commit = (
+        repo_commit
+        or subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=10,
+        ).stdout.strip()
+    )
+    command = _compose_services()["tei-gpu"]["command"]
+    revision = command[command.index("--revision") + 1]
+    tei_images = {}
+    for device, container in zip(rerankers, tei, strict=True):
+        args = container["cmd"]
+        try:
+            active_revision = args[args.index("--revision") + 1]
+        except (AttributeError, IndexError, ValueError):
+            raise ValueError(f"TEI {device} does not report a pinned reranker revision") from None
+        if active_revision != revision:
+            raise ValueError(f"TEI {device} uses {active_revision}, expected {revision}")
+        tei_images[device] = container["image"]
+    return {
+        "onyx_tag": onyx_image.split("@", 1)[0].rsplit(":", 1)[-1],
+        "onyx_image": onyx_image,
+        "tei_images": tei_images,
+        "reranker_revision": revision,
+        **_benchmark_provenance(evaluation),
         "onyx_llm": HAIKU.model_name,
         "local_model": LOCAL_MODEL,
         "run_date": datetime.now(UTC).date().isoformat(),
@@ -143,9 +189,35 @@ def _write_setup(
     )
 
 
+def _switch_to_local(admin: OnyxAdmin) -> None:
+    try:
+        admin.use_models(LOCAL)
+    except OnyxAdminError as error:
+        try:
+            text_model, selection_model = admin.active_models()
+            observed = f"Onyx models are text={text_model}, selection={selection_model}."
+        except OnyxAdminError:
+            observed = "Could not read the active Onyx models."
+        raise WrongModelError(f"Switch to {LOCAL_MODEL} failed. {error}. {observed}") from None
+
+
 def _restore_haiku(admin: OnyxAdmin) -> None:
     admin.use_models(HAIKU)
-    require_expected_llm(get_setup("S3"), *admin.active_models(), LOCAL_MODEL)
+    text_model, selection_model = admin.active_models()
+    if (text_model, selection_model) != (HAIKU.model_name, HAIKU.model_name):
+        raise WrongModelError(
+            f"Haiku restore did not take effect. "
+            f"Onyx models are text={text_model}, selection={selection_model}."
+        )
+
+
+def _required_containers(setup: Setup, onyx_containers: Sequence[str]) -> list[str]:
+    required = list(onyx_containers)
+    if setup.reranker is not Reranker.NONE:
+        required.append(_container(f"tei-{setup.reranker.value}"))
+    if setup.onyx_llm is OnyxLlm.LOCAL:
+        required.append(_container("llama-server"))
+    return required
 
 
 def _announce_progress(setup: Setup, completed: int, total: int) -> None:
@@ -161,6 +233,8 @@ def run_retrieval(
     pipeline: Pipeline,
     sampler_factory: Callable[[], ResourceSampler] = ResourceSampler,
     oom_check: Callable[[Sequence[str]], list[str]] = oom_killed_containers,
+    *,
+    state_reader: Callable[[Sequence[str]], dict[str, ContainerState]] = container_states,
 ) -> int:
     setups = [get_setup(name) for name in setup_names]
     if not setups or len(set(setup_names)) != len(setup_names) or (runs is not None and runs < 1):
@@ -172,24 +246,37 @@ def run_retrieval(
             f"Onyx does not match the benchmark corpus. "
             f"{len(evaluation.corpus_ids - current)} missing, {len(current - evaluation.corpus_ids)} extra."
         )
-    manifest = collect_run_metadata(evaluation, setups)
     containers = [
         _container(name)
         for name, config in _compose_services().items()
         if not config.get("profiles")
     ]
     local_active = False
+    repo_commit = None
     try:
         try:
             for setup in setups:
                 if setup.onyx_llm is OnyxLlm.LOCAL and not local_active:
                     local_active = True
-                    admin.use_models(LOCAL)
+                    _switch_to_local(admin)
                 if setup.onyx_llm is OnyxLlm.HAIKU and local_active:
                     _restore_haiku(admin)
                     local_active = False
                 if setup.onyx_llm is not OnyxLlm.NONE:
                     require_expected_llm(setup, *admin.active_models(), LOCAL_MODEL)
+
+                manifest = collect_run_metadata(evaluation, [setup], repo_commit=repo_commit)
+                repo_commit = manifest["repo_commit"]
+                required = _required_containers(setup, containers)
+                before = state_reader(required)
+                unavailable = [
+                    name for name in required if not before[name].running or before[name].oom_killed
+                ]
+                if unavailable:
+                    print(
+                        f"Required containers are unavailable: {', '.join(unavailable)}", flush=True
+                    )
+                    return 1
 
                 questions = evaluation.for_setup(setup)
                 run_count = setup.runs if runs is None else runs
@@ -209,12 +296,42 @@ def run_retrieval(
                 if killed:
                     print(f"Docker reported an out-of-memory kill: {', '.join(killed)}", flush=True)
                     return 1
+                after = state_reader(required)
+                unstable = [
+                    name
+                    for name in required
+                    if not after[name].running
+                    or after[name].oom_killed
+                    or before[name] != after[name]
+                ]
+                if unstable:
+                    print(
+                        f"Containers restarted, stopped, or changed: {', '.join(unstable)}",
+                        flush=True,
+                    )
+                    return 1
+                resources = sampler.summary()
+                missing = [
+                    name
+                    for name in required
+                    if name not in resources or resources[name].samples < 1
+                ]
+                if missing:
+                    print(f"No resource samples for: {', '.join(missing)}", flush=True)
+                    return 1
                 path = settings.results_dir / "runs" / f"{setup.name}.jsonl"
-                _write_setup(path, records, sampler.summary(), manifest)
+                _write_setup(path, records, {name: resources[name] for name in required}, manifest)
                 print(f"{setup.name}: saved {len(records)} results to {path}", flush=True)
         finally:
             if local_active:
-                _restore_haiku(admin)
+                original_error = sys.exception()
+                try:
+                    _restore_haiku(admin)
+                except (OnyxAdminError, WrongModelError) as restore_error:
+                    message = f"Could not restore Haiku. {restore_error}"
+                    if original_error is None:
+                        raise WrongModelError(message) from None
+                    print(message, file=sys.stderr, flush=True)
     except WrongModelError as error:
         print(error, flush=True)
         return 1
