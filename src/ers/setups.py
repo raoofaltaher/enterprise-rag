@@ -37,7 +37,7 @@ SETUPS = (
     Setup("S2", False, None, Reranker.GPU, OnyxLlm.NONE),
     Setup("S2-cpu", False, None, Reranker.CPU, OnyxLlm.NONE, answer_run=False, warmup=2, runs=1),
     Setup("S3", True, None, Reranker.NONE, OnyxLlm.HAIKU),
-    Setup("S4", False, 20, Reranker.NONE, OnyxLlm.HAIKU),
+    Setup("S4", True, None, Reranker.GPU, OnyxLlm.HAIKU),
     Setup("S5", True, 20, Reranker.NONE, OnyxLlm.HAIKU),
     Setup("S6", True, 20, Reranker.GPU, OnyxLlm.HAIKU),
     Setup("S5-local", True, 20, Reranker.NONE, OnyxLlm.LOCAL),

@@ -93,6 +93,32 @@ def test_selection_failed_flag():
     assert result.document_ids == ["a", "b", "c"]
 
 
+@pytest.mark.parametrize("setup", ["S6", "S6-local"])
+def test_null_selection_keeps_onyx_order_with_reranker(setup):
+    class UnneededTei:
+        def rerank(self, query, texts):
+            pytest.fail("Failed selection should use the Onyx order immediately")
+
+    result = Pipeline(FakeOnyx(), {Reranker.GPU: UnneededTei()}).search("query", get_setup(setup))
+    assert result.selection_failed and not result.reranked
+    assert result.document_ids == ["a", "b", "c"]
+    assert [row.score for row in result.sections] == [0.2, 0.3, 0.4]
+    assert "selection" in result.message
+
+
+def test_unavailable_reranker_keeps_onyx_order_with_selection():
+    class OfflineTei:
+        def rerank(self, query, texts):
+            raise TeiError("offline")
+
+    result = Pipeline(FakeOnyx(["c"]), {Reranker.GPU: OfflineTei()}).search(
+        "query", get_setup("S6")
+    )
+    assert not result.selection_failed and not result.reranked
+    assert result.document_ids == ["a", "b", "c"]
+    assert "offline" in result.message
+
+
 def test_timings():
     readings = iter([0, 1, 1, 3, 3.5])
     result = Pipeline(FakeOnyx(), {Reranker.GPU: FakeTei()}, clock=lambda: next(readings)).search(

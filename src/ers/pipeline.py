@@ -101,11 +101,14 @@ class Pipeline:
             num_hits=50,
         )
         onyx_ms = (self._clock() - started) * 1000
+        selection_requested = setup.llm_selection_docs is not None
+        selected_ids = response.llm_selected_doc_ids if selection_requested else None
+        selection_failed = selection_requested and selected_ids is None
         scores = None
-        message = None
+        message = "Onyx document selection failed" if selection_failed else None
         rerank_ms = 0.0
 
-        if setup.reranker is not Reranker.NONE and response.sections:
+        if setup.reranker is not Reranker.NONE and response.sections and not selection_failed:
             reranker = self.rerankers.get(setup.reranker)
             if reranker is None:
                 message = f"TEI {setup.reranker.value} is not configured"
@@ -119,16 +122,15 @@ class Pipeline:
                     message = f"Reranker unavailable: {error}"
                 rerank_ms = (self._clock() - rerank_started) * 1000
 
-        selected_ids = (
-            response.llm_selected_doc_ids if setup.llm_selection_docs is not None else None
+        ordered = order_sections(
+            response.sections, scores, selected_ids if message is None else None
         )
-        ordered = order_sections(response.sections, scores, selected_ids)
         document_ids = unique_document_ids(ordered)[:top_k]
         return SearchResult(
             sections=ordered[:top_k],
             document_ids=document_ids,
             reranked=scores is not None,
-            selection_failed=setup.llm_selection_docs is not None and selected_ids is None,
+            selection_failed=selection_failed,
             message=message,
             timings_ms={
                 "onyx": onyx_ms,
