@@ -59,6 +59,13 @@ def _check(response: httpx2.Response, operation: str, *secrets: str) -> None:
     raise OnyxAdminError(f"{operation}: {error}")
 
 
+def _provider_id(body: object) -> int:
+    provider_id = body.get("id") if isinstance(body, dict) else None
+    if type(provider_id) is not int:
+        raise OnyxAdminError("Onyx returned an invalid provider response")
+    return provider_id
+
+
 def anthropic_provider_body(api_key: str) -> dict:
     return {
         "name": ANTHROPIC_PROVIDER,
@@ -157,14 +164,15 @@ class OnyxAdmin:
         return data
 
     def provider_id(self, name: str) -> int | None:
-        return next(
-            (
-                provider["id"]
-                for provider in self._providers()["providers"]
-                if provider["name"] == name
-            ),
-            None,
-        )
+        providers = self._providers().get("providers")
+        if not isinstance(providers, list):
+            raise OnyxAdminError("Onyx returned an invalid provider response")
+        for provider in providers:
+            if not isinstance(provider, dict) or not isinstance(provider.get("name"), str):
+                raise OnyxAdminError("Onyx returned an invalid provider response")
+            if provider["name"] == name:
+                return _provider_id(provider)
+        return None
 
     def upsert_provider(self, body: dict) -> int:
         existing = self.provider_id(body["name"])
@@ -176,7 +184,11 @@ class OnyxAdmin:
             json=payload,
         )
         _check(response, f"Save provider {body['name']}", self.token, body.get("api_key", ""))
-        return response.json()["id"]
+        try:
+            result = response.json()
+        except ValueError:
+            raise OnyxAdminError("Onyx returned an invalid provider response") from None
+        return _provider_id(result)
 
     def use_models(self, target: ModelTarget) -> None:
         provider_id = self.provider_id(target.provider_name)
