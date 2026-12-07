@@ -1,9 +1,12 @@
+import json
 from pathlib import Path
 
 import pytest
 
 from ers.cli import build_pipeline, main, parse_args
 from ers.config import Settings
+from ers.onyx_admin import HAIKU, LOCAL
+from ers.pipeline import SearchResult
 from ers.setups import Reranker
 
 
@@ -35,6 +38,41 @@ def test_build_pipeline_maps_rerankers():
         assert pipeline.rerankers[Reranker.GPU]._base == settings.tei_url
         assert pipeline.rerankers[Reranker.CPU]._base == settings.tei_cpu_url
         assert pipeline.rerankers[Reranker.CPU]._timeout_s > 80
+
+
+@pytest.mark.parametrize(
+    ("setup", "active", "expected"),
+    [
+        ("S5-local", (HAIKU.model_name, HAIKU.model_name), LOCAL.model_name),
+        ("S4", (HAIKU.model_name, LOCAL.model_name), HAIKU.model_name),
+    ],
+)
+def test_search_checks_the_active_models(monkeypatch, capsys, setup, active, expected):
+    monkeypatch.setenv("ONYX_URL", "http://onyx.test")
+    monkeypatch.setenv("ONYX_PAT", "example-token")
+    monkeypatch.setattr("ers.onyx_admin.OnyxAdmin.active_models", lambda _: active)
+
+    def build_pipeline(settings):
+        pytest.fail("Search should stop when Onyx is using the wrong model")
+
+    monkeypatch.setattr("ers.cli.build_pipeline", build_pipeline)
+    assert main(["search", "query", "--setup", setup]) == 1
+    error = capsys.readouterr().err
+    assert setup in error and expected in error and all(model in error for model in active)
+
+
+def test_search_reports_selection_failure(monkeypatch, capsys):
+    monkeypatch.setenv("ONYX_URL", "http://onyx.test")
+    monkeypatch.setenv("ONYX_PAT", "example-token")
+    monkeypatch.setattr("ers.onyx_admin.OnyxAdmin.active_models", lambda _: (HAIKU.model_name,) * 2)
+
+    def search(self, query, setup, top_k):
+        assert (query, setup.name, top_k) == ("query", "S5", 3)
+        return SearchResult([], [], False, True, "Selection failed", {})
+
+    monkeypatch.setattr("ers.pipeline.Pipeline.search", search)
+    assert main(["search", "query", "--setup", "S5", "--top-k", "3"]) == 0
+    assert json.loads(capsys.readouterr().out)["selection_failed"] is True
 
 
 def test_help_exits_zero(capsys):
