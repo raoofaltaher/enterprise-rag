@@ -176,7 +176,13 @@ class OnyxClient:
     def list_ingested_ids(self) -> set[str]:
         response = self._request("GET", _INGESTION)
         try:
-            return {doc["document_id"] for doc in response.json()}
+            body = response.json()
+            if not isinstance(body, list):
+                raise TypeError
+            ids = [doc["document_id"] for doc in body]
+            if not all(isinstance(doc_id, str) and doc_id.strip() for doc_id in ids):
+                raise TypeError
+            return set(ids)
         except (KeyError, TypeError, ValueError):
             raise OnyxError("Invalid Onyx ingestion list", response.status_code) from None
 
