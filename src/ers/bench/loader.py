@@ -28,7 +28,7 @@ def load_documents(
 ) -> LoadReport:
     if concurrency < 1:
         raise ValueError("Concurrency must be positive")
-    existing = client.list_ingested_ids()
+    existing = set(client.list_ingested_ids())
     report = LoadReport()
     pending: dict[Future[None], str] = {}
 
@@ -53,6 +53,7 @@ def load_documents(
                 elif not doc.content or not doc.content.strip():
                     report.skipped_empty += 1
                 else:
+                    existing.add(doc.doc_id)
                     pending[pool.submit(client.ingest, to_ingest_document(doc))] = doc.doc_id
                     if len(pending) == concurrency:
                         collect()

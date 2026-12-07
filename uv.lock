@@ -180,6 +180,7 @@ dependencies = [
     { name = "huggingface-hub" },
     { name = "mcp" },
     { name = "pyarrow" },
+    { name = "pydantic" },
     { name = "pyyaml" },
     { name = "uvicorn" },
 ]
@@ -199,6 +200,7 @@ requires-dist = [
     { name = "huggingface-hub" },
     { name = "mcp", specifier = "==2.3.0" },
     { name = "pyarrow" },
+    { name = "pydantic", specifier = ">=2.0" },
     { name = "pyyaml" },
     { name = "uvicorn" },
 ]

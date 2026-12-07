@@ -22,6 +22,7 @@ x-backend-env: &backend-env
   S3_ENDPOINT_URL: http://object-store:8333
   S3_FILE_STORE_BUCKET_NAME: onyx-file-store-bucket
   USE_IAM_AUTH: "false"
+  WEB_DOMAIN: http://127.0.0.1:3700
   USER_AUTH_SECRET: ${USER_AUTH_SECRET:?USER_AUTH_SECRET must be set in .env}
 
 x-logging: &default-logging
@@ -38,6 +39,25 @@ x-gpu: &gpu
           count: 1
           capabilities:
             - gpu
+
+x-ers-service: &ers-service
+  profiles: [service]
+  build: .
+  image: ${ERS_IMAGE:-enterprise-rag:local}
+  environment:
+    ONYX_URL: http://api_server:8080
+    ONYX_PAT: ${ONYX_PAT:-}
+    TEI_URL: http://tei-gpu:80
+    TEI_CPU_URL: http://tei-cpu:80
+  logging: *default-logging
+  depends_on:
+    api_server:
+      condition: service_healthy
+  deploy:
+    resources:
+      limits:
+        cpus: "0.5"
+        memory: 512m
 
 services:
   api_server:
@@ -376,6 +396,24 @@ services:
         limits:
           cpus: "0.25"
           memory: 512m
+  ers-api:
+    <<: *ers-service
+    command: ["serve", "--host", "0.0.0.0", "--port", "8100"]
+    ports: ["127.0.0.1:8100:8100"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8100), 2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  ers-mcp:
+    <<: *ers-service
+    command: ["mcp", "--host", "0.0.0.0", "--port", "8101"]
+    ports: ["127.0.0.1:8101:8101"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8101), 2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
   tei-gpu:
     profiles: [gpu]
     image: ${TEI_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:120-1.10@sha256:ec89838cb0ecbbd7ae791c6229dbe126d9e28c314dbecabaef04d07c9a6c75fd}

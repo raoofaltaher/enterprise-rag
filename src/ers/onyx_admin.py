@@ -96,7 +96,11 @@ def create_token(
 ) -> str:
     base = base_url.rstrip("/")
     try:
-        with nullcontext(http) if http is not None else httpx2.Client(timeout=_TIMEOUT) as client:
+        with (
+            nullcontext(http)
+            if http is not None
+            else httpx2.Client(timeout=_TIMEOUT, trust_env=False) as client
+        ):
             register = client.post(
                 f"{base}/auth/register", json={"email": email, "password": password}
             )
@@ -112,7 +116,7 @@ def create_token(
             )
             _check(created, "Create Onyx token", email, password)
             token = created.json()["token"]
-    except httpx2.RequestError as error:
+    except (httpx2.RequestError, httpx2.InvalidURL) as error:
         raise OnyxAdminError(f"Onyx token request failed: {type(error).__name__}") from None
     except (KeyError, TypeError, ValueError):
         raise OnyxAdminError("Onyx returned an invalid token response") from None
@@ -133,9 +137,9 @@ class OnyxAdmin:
         try:
             if self.http is not None:
                 return self.http.request(method, url, headers=headers, **kwargs)
-            with httpx2.Client(timeout=_TIMEOUT) as client:
+            with httpx2.Client(timeout=_TIMEOUT, trust_env=False) as client:
                 return client.request(method, url, headers=headers, **kwargs)
-        except httpx2.RequestError as error:
+        except (httpx2.RequestError, httpx2.InvalidURL) as error:
             raise OnyxAdminError(f"{method} {path}: {type(error).__name__}") from None
 
     def token_works(self) -> bool:
@@ -218,7 +222,11 @@ def bootstrap(env_path: Path, http: httpx2.Client | None = None) -> list[str]:
             raise OnyxAdminError(f"{name} is required")
     base = values["ONYX_URL"]
     token = values.get("ONYX_PAT", "")
-    with nullcontext(http) if http is not None else httpx2.Client(timeout=_TIMEOUT) as client:
+    with (
+        nullcontext(http)
+        if http is not None
+        else httpx2.Client(timeout=_TIMEOUT, trust_env=False) as client
+    ):
         admin = OnyxAdmin(base, token, client)
         if token and admin.token_works():
             message = "Reused the existing Onyx token"

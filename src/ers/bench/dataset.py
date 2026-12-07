@@ -154,7 +154,8 @@ def sparse_checkout_commands(target: Path) -> list[list[str]]:
 
 
 def verify_bench_code(target: Path) -> None:
-    required = [target / entry.strip("/") for entry in BENCH_SPARSE_PATHS]
+    paths = [entry.strip("/") for entry in BENCH_SPARSE_PATHS]
+    required = [target / path for path in paths]
     if not (target / ".git").exists() or not all(path.exists() for path in required):
         raise ValueError(f"Incomplete benchmark checkout at {target}")
     try:
@@ -168,6 +169,24 @@ def verify_bench_code(target: Path) -> None:
         raise ValueError(f"Cannot read benchmark revision at {target}") from None
     if result.stdout.strip() != BENCH_COMMIT:
         raise ValueError(f"Benchmark checkout at {target} must be at {BENCH_COMMIT}")
+    diff = subprocess.run(
+        ["git", "-C", str(target), "diff", "--quiet", "HEAD", "--", *paths],
+        capture_output=True,
+        check=False,
+    )
+    if diff.returncode == 1:
+        raise ValueError(f"Modified benchmark files at {target}")
+    if diff.returncode != 0:
+        raise ValueError(f"Cannot verify benchmark files at {target}")
+    extras = subprocess.run(
+        ["git", "-C", str(target), "ls-files", "--others", "--exclude=__pycache__/", "--", *paths],
+        capture_output=True,
+        check=False,
+    )
+    if extras.returncode != 0:
+        raise ValueError(f"Cannot verify benchmark files at {target}")
+    if extras.stdout.strip():
+        raise ValueError(f"Unexpected benchmark files at {target}")
 
 
 def fetch_bench_code(target: Path = BENCH_DIR) -> Path:

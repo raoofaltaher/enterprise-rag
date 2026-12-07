@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import random
 import subprocess
@@ -6,6 +7,7 @@ import sys
 from io import TextIOWrapper
 from pathlib import Path
 
+from ers._search_contract import DEFAULT_TOP_K, SearchRequest
 from ers.bench.dataset import (
     BENCH_DIR,
     CORPUS_FILE,
@@ -23,16 +25,28 @@ from ers.bench.dataset import (
     write_corpus_ids,
 )
 from ers.bench.loader import load_documents, prune_documents, wait_until_searchable
-from ers.config import MissingSettingError, load_settings
-from ers.onyx_admin import OnyxAdminError
+from ers.config import MissingSettingError, Settings, load_settings
+from ers.onyx_admin import HAIKU, LOCAL, OnyxAdmin, OnyxAdminError
 from ers.onyx_client import OnyxClient, OnyxError
+from ers.pipeline import Pipeline
+from ers.setups import SERVICE_SETUP, SETUPS, OnyxLlm, Reranker, get_setup
 from ers.stack import run_setup
+from ers.tei_client import TeiClient
+
+CPU_RERANK_TIMEOUT_S = 180.0
 
 
 def _positive_int(value: str) -> int:
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def _port(value: str) -> int:
+    number = _positive_int(value)
+    if number > 65535:
+        raise argparse.ArgumentTypeError("must be at most 65535")
     return number
 
 
@@ -54,11 +68,27 @@ def build_parser() -> argparse.ArgumentParser:
     load.add_argument("--concurrency", type=_positive_int, default=4)
     load.set_defaults(handler=_load)
 
-    search = commands.add_parser(
+    onyx_search = commands.add_parser(
         "onyx-search", help="Search Onyx without LLM expansion or selection"
     )
+    onyx_search.add_argument("query")
+    onyx_search.set_defaults(handler=_onyx_search)
+
+    search = commands.add_parser("search", help="Run a benchmark search setup")
     search.add_argument("query")
+    search.add_argument("--setup", choices=[setup.name for setup in SETUPS], default=SERVICE_SETUP)
+    search.add_argument("--top-k", type=_positive_int, default=DEFAULT_TOP_K)
     search.set_defaults(handler=_search)
+
+    serve = commands.add_parser("serve", help="Serve the reranked search REST API")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=_port, default=8100)
+    serve.set_defaults(handler=_serve)
+
+    mcp = commands.add_parser("mcp", help="Serve the reranked search MCP tool")
+    mcp.add_argument("--host", default="127.0.0.1")
+    mcp.add_argument("--port", type=_port, default=8101)
+    mcp.set_defaults(handler=_mcp)
     return parser
 
 
@@ -127,7 +157,7 @@ def _load(args: argparse.Namespace) -> int:
     return int(bool(report.failed or report.skipped_empty or missing))
 
 
-def _search(args: argparse.Namespace) -> int:
+def _onyx_search(args: argparse.Namespace) -> int:
     settings = load_settings()
     with OnyxClient(settings.onyx_url, settings.onyx_pat) as client:
         result = client.search(
@@ -137,6 +167,66 @@ def _search(args: argparse.Namespace) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     for section in result.sections[:10]:
         print(f"{section.onyx_rank}\t{section.document_id}\t{section.score}\t{section.title}")
+    return 0
+
+
+def build_pipeline(settings: Settings) -> Pipeline:
+    return Pipeline(
+        OnyxClient(settings.onyx_url, settings.onyx_pat),
+        {
+            Reranker.GPU: TeiClient(settings.tei_url),
+            Reranker.CPU: TeiClient(settings.tei_cpu_url, timeout_s=CPU_RERANK_TIMEOUT_S),
+        },
+    )
+
+
+def _search(args: argparse.Namespace) -> int:
+    request = SearchRequest(query=args.query, top_k=args.top_k)
+    settings = load_settings()
+    setup = get_setup(args.setup)
+    if setup.onyx_llm is not OnyxLlm.NONE:
+        target = LOCAL if setup.onyx_llm is OnyxLlm.LOCAL else HAIKU
+        text_model, selection_model = OnyxAdmin(
+            settings.onyx_url, settings.onyx_pat
+        ).active_models()
+        if (text_model, selection_model) != (target.model_name, target.model_name):
+            raise OnyxAdminError(
+                f"{setup.name} requires {target.model_name}. "
+                f"Onyx currently uses {text_model} for text and {selection_model} for selection."
+            )
+    with build_pipeline(settings) as pipeline:
+        result = pipeline.search(request.query, setup, request.top_k)
+    print(
+        json.dumps(result.to_payload(request.top_k) | {"selection_failed": result.selection_failed})
+    )
+    return 0
+
+
+def _serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from ers.api import create_app
+
+    with build_pipeline(load_settings()) as pipeline:
+        uvicorn.run(create_app(pipeline), host=args.host, port=args.port, proxy_headers=False)
+    return 0
+
+
+def _mcp(args: argparse.Namespace) -> int:
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    from ers.mcp_server import create_mcp_server
+
+    hosts = [f"127.0.0.1:{args.port}", f"localhost:{args.port}"]
+    with build_pipeline(load_settings()) as pipeline:
+        create_mcp_server(pipeline).run(
+            transport="streamable-http",
+            host=args.host,
+            port=args.port,
+            transport_security=TransportSecuritySettings(
+                allowed_hosts=hosts, allowed_origins=[f"http://{host}" for host in hosts]
+            ),
+        )
     return 0
 
 
