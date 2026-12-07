@@ -63,9 +63,11 @@ def test_register_error_omits_sensitive_input(status):
             "detail": [{"type": "value_error", "msg": "Invalid input", "input": "sk-secret"}],
         },
     )
-    with httpx2.Client(transport=httpx2.MockTransport(lambda _: response)) as http:
-        with pytest.raises(OnyxAdminError, match=str(status)) as error:
-            create_token(BASE, "admin@example.com", "example-password", http)
+    with (
+        httpx2.Client(transport=httpx2.MockTransport(lambda _: response)) as http,
+        pytest.raises(OnyxAdminError, match=str(status)) as error,
+    ):
+        create_token(BASE, "admin@example.com", "example-password", http)
     assert "sk-secret" not in str(error.value)
     assert "VALIDATION" in str(error.value)
     assert "value_error" in str(error.value)
@@ -108,9 +110,11 @@ def test_use_models_unknown_provider_raises():
         assert request.method == "GET"
         return httpx2.Response(200, json={"providers": []})
 
-    with httpx2.Client(transport=httpx2.MockTransport(handle)) as http:
-        with pytest.raises(OnyxAdminError, match="Anthropic"):
-            OnyxAdmin(BASE, "t", http).use_models(HAIKU)
+    with (
+        httpx2.Client(transport=httpx2.MockTransport(handle)) as http,
+        pytest.raises(OnyxAdminError, match="Anthropic"),
+    ):
+        OnyxAdmin(BASE, "t", http).use_models(HAIKU)
 
 
 def test_active_models():

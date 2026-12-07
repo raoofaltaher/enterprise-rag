@@ -4,8 +4,6 @@ from pathlib import Path
 
 import httpx2
 
-from ers.stack import read_env_file, set_env_value
-
 HAIKU_MODEL = "claude-haiku-5-5"
 LOCAL_MODEL = "qwen3-4b-instruct-2507"
 LOCAL_API_BASE = "http://llama-server:8080"
@@ -200,6 +198,8 @@ class OnyxAdmin:
 
 
 def bootstrap(env_path: Path, http: httpx2.Client | None = None) -> list[str]:
+    from ers.stack import read_env_file, set_env_value
+
     values = read_env_file(env_path)
     for name in ("ONYX_URL", "ONYX_ADMIN_EMAIL", "ONYX_ADMIN_PASSWORD", "ANTHROPIC_API_KEY"):
         if not values.get(name):

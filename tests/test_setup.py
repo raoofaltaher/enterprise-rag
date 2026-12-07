@@ -1,0 +1,71 @@
+from pathlib import Path
+from subprocess import CompletedProcess
+
+from ers.stack import compose_up_command, run_setup
+
+
+def test_compose_up_command():
+    assert compose_up_command(["gpu"]) == [
+        "docker",
+        "compose",
+        "--profile",
+        "gpu",
+        "up",
+        "-d",
+        "--wait",
+    ]
+
+
+def test_setup_stops_without_anthropic_key(tmp_path, capsys):
+    (tmp_path / "compose.yaml").write_bytes(Path("compose.yaml").read_bytes())
+
+    def not_called(*args, **kwargs):
+        raise AssertionError("setup continued without an Anthropic key")
+
+    assert run_setup(tmp_path, ["gpu"], False, runner=not_called, bootstrapper=not_called) == 2
+    assert (
+        "ANTHROPIC_API_KEY is empty in .env; add it and run ers setup again"
+        in capsys.readouterr().out
+    )
+
+
+def test_setup_stops_on_policy_problem(tmp_path, capsys):
+    (tmp_path / "compose.yaml").write_text(
+        'services: {nginx: {profiles: [gpu], image: "a@sha256:1", ports: ["3700:80"]}}'
+    )
+    (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=example-key\n")
+
+    def not_called(*args, **kwargs):
+        raise AssertionError("setup started a stack with an invalid port")
+
+    assert run_setup(tmp_path, ["gpu"], False, runner=not_called) == 1
+    assert "3700:80" in capsys.readouterr().out
+
+
+def test_setup_order(tmp_path):
+    (tmp_path / "compose.yaml").write_bytes(Path("compose.yaml").read_bytes())
+    (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=example-key\n")
+    (tmp_path / "vendor/EnterpriseRAG-Bench").mkdir(parents=True)
+    calls = []
+
+    def fetch_code():
+        raise AssertionError("setup fetched an existing checkout")
+
+    def fetch_model():
+        calls.append("model")
+        return tmp_path / "model"
+
+    def runner(command, *, cwd, check):
+        assert cwd == tmp_path
+        assert check
+        assert command == compose_up_command(["gpu", "local-llm"])
+        calls.append("compose")
+        return CompletedProcess(command, 0)
+
+    def bootstrapper(path):
+        assert path == tmp_path / ".env"
+        calls.append("bootstrap")
+        return ["Bootstrapped"]
+
+    assert run_setup(tmp_path, ["gpu"], True, runner, bootstrapper, fetch_code, fetch_model) == 0
+    assert calls == ["model", "compose", "bootstrap"]

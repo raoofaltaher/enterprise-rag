@@ -78,18 +78,22 @@ def test_search_response_parsing():
 
 
 def test_error_field_raises():
-    with client_for(lambda _: httpx2.Response(200, json={"error": "boom"})) as client:
-        with pytest.raises(OnyxError, match="boom"):
-            search(client)
+    with (
+        client_for(lambda _: httpx2.Response(200, json={"error": "boom"})) as client,
+        pytest.raises(OnyxError, match="boom"),
+    ):
+        search(client)
 
 
 @pytest.mark.parametrize(
     ("status", "exception"), [(401, OnyxAuthError), (403, OnyxAuthError), (500, OnyxError)]
 )
 def test_http_error_status(status, exception):
-    with client_for(lambda _: httpx2.Response(status)) as client:
-        with pytest.raises(exception) as error:
-            search(client)
+    with (
+        client_for(lambda _: httpx2.Response(status)) as client,
+        pytest.raises(exception) as error,
+    ):
+        search(client)
     assert error.value.status == status
 
 
@@ -97,9 +101,8 @@ def test_timeout_raises_onyx_error():
     def handle(request):
         raise httpx2.ReadTimeout("timeout", request=request)
 
-    with client_for(handle) as client:
-        with pytest.raises(OnyxError) as error:
-            search(client)
+    with client_for(handle) as client, pytest.raises(OnyxError) as error:
+        search(client)
     assert error.value.status is None
 
 
