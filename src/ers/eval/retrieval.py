@@ -1,6 +1,15 @@
 import math
+import random
 from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 from itertools import islice
+from statistics import fmean
+
+NDCG_RATIO_MIN = 0.95
+CI_LOW_MIN = -0.05
+LATENCY_RATIO_MAX = 0.5
+BOOTSTRAP_RESAMPLES = 10_000
+BOOTSTRAP_SEED = 20261202
 
 
 def recall_at_k(ranked: Sequence[str], relevant: Collection[str], k: int = 10) -> float:
@@ -37,3 +46,68 @@ def percentile(values: Sequence[float], p: float) -> float | None:
     lower = math.floor(rank)
     upper = math.ceil(rank)
     return ordered[lower] + (ordered[upper] - ordered[lower]) * (rank - lower)
+
+
+def paired_bootstrap_ci(
+    a: Sequence[float],
+    b: Sequence[float],
+    resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+    confidence: float = 0.95,
+) -> tuple[float, float]:
+    if not a or len(a) != len(b):
+        raise ValueError("The bootstrap requires nonempty paired samples of equal length")
+    if resamples < 1 or not 0 < confidence < 1:
+        raise ValueError("Use a positive resample count and a confidence between 0 and 1")
+
+    differences = [left - right for left, right in zip(a, b, strict=True)]
+    rng = random.Random(seed)
+    count = len(differences)
+    means = [
+        fmean(differences[rng.randrange(count)] for _ in range(count)) for _ in range(resamples)
+    ]
+    if len(means) == 1:
+        return means[0], means[0]
+    low = percentile(means, 50 * (1 - confidence))
+    high = percentile(means, 50 * (1 + confidence))
+    assert low is not None and high is not None
+    return low, high
+
+
+@dataclass(frozen=True)
+class Verdict:
+    confirmed: bool
+    ndcg_ratio: float
+    ci_low: float
+    ci_high: float
+    latency_ratio: float
+    reasons: list[str]
+
+
+def hypothesis_verdict(
+    s2_ndcg: Sequence[float],
+    s5_ndcg: Sequence[float],
+    s2_p50_ms: float,
+    s5_p50_ms: float,
+) -> Verdict:
+    if not s2_ndcg and not s5_ndcg:
+        return Verdict(
+            False, math.nan, math.nan, math.nan, math.nan, ["No paired S2 and S5 results"]
+        )
+
+    ci_low, ci_high = paired_bootstrap_ci(s2_ndcg, s5_ndcg)
+    baseline_ndcg = fmean(s5_ndcg)
+    ndcg_ratio = fmean(s2_ndcg) / baseline_ndcg if baseline_ndcg > 0 else math.nan
+    latency_ratio = s2_p50_ms / s5_p50_ms if s5_p50_ms > 0 else math.nan
+    reasons = []
+    if not math.isfinite(ndcg_ratio):
+        reasons.append("The nDCG@10 ratio is undefined")
+    elif ndcg_ratio < NDCG_RATIO_MIN:
+        reasons.append(f"S2 mean nDCG@10 is below {NDCG_RATIO_MIN:.0%} of S5")
+    if ci_low < CI_LOW_MIN and not math.isclose(ci_low, CI_LOW_MIN, rel_tol=0, abs_tol=1e-12):
+        reasons.append(f"The paired nDCG@10 interval starts below {CI_LOW_MIN}")
+    if not math.isfinite(latency_ratio):
+        reasons.append("The p50 latency ratio is undefined")
+    elif latency_ratio > LATENCY_RATIO_MAX:
+        reasons.append(f"S2 p50 latency exceeds {LATENCY_RATIO_MAX:.0%} of S5")
+    return Verdict(not reasons, ndcg_ratio, ci_low, ci_high, latency_ratio, reasons)
