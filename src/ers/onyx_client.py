@@ -56,7 +56,7 @@ def _section(row: dict, rank: int) -> OnyxSection:
     title = row.get("title")
     link = row.get("link")
     score = row.get("score")
-    if not isinstance(doc_id, str) or not isinstance(content, str):
+    if not isinstance(doc_id, str) or not doc_id.strip() or not isinstance(content, str):
         raise TypeError
     if any(
         value is not None and not isinstance(value, str) for value in (semantic_title, title, link)
@@ -73,7 +73,7 @@ class OnyxClient:
     ):
         self._base = base_url.rstrip("/")
         self._token = token
-        self._http = http if http is not None else httpx2.Client()
+        self._http = http if http is not None else httpx2.Client(trust_env=False)
         self._owns_client = http is None
         self._timeout_s = timeout_s
 
@@ -96,7 +96,7 @@ class OnyxClient:
                 timeout=self._timeout_s,
                 **kwargs,
             )
-        except httpx2.RequestError as error:
+        except (httpx2.RequestError, httpx2.InvalidURL) as error:
             raise OnyxError(f"{method} {path}: {type(error).__name__}") from None
         status = response.status_code
         if status in (401, 403):
@@ -176,7 +176,13 @@ class OnyxClient:
     def list_ingested_ids(self) -> set[str]:
         response = self._request("GET", _INGESTION)
         try:
-            return {doc["document_id"] for doc in response.json()}
+            body = response.json()
+            if not isinstance(body, list):
+                raise TypeError
+            ids = [doc["document_id"] for doc in body]
+            if not all(isinstance(doc_id, str) and doc_id.strip() for doc_id in ids):
+                raise TypeError
+            return set(ids)
         except (KeyError, TypeError, ValueError):
             raise OnyxError("Invalid Onyx ingestion list", response.status_code) from None
 

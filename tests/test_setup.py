@@ -2,7 +2,9 @@ import json
 from pathlib import Path
 from subprocess import CompletedProcess
 
-from ers.stack import compose_up_command, load_compose, run_setup
+import pytest
+
+from ers.stack import LLAMA_MODEL_FILE, compose_up_command, load_compose, run_setup
 
 
 def test_compose_up_command():
@@ -63,7 +65,8 @@ def test_setup_order(tmp_path, monkeypatch):
         compose = ["docker", "compose", "--file", "compose.yaml", "--env-file", ".env"]
         compose.extend(["--profile", "gpu", "--profile", "local-llm"])
         if command == [*compose, "config", "--format", "json"]:
-            assert kwargs == {"capture_output": True, "text": True}
+            assert kwargs["capture_output"] and kwargs["text"]
+            assert kwargs["env"]["COMPOSE_PROFILES"] == ""
             calls.append("config")
             return CompletedProcess(
                 command, 0, stdout=json.dumps(load_compose(tmp_path / "compose.yaml"))
@@ -79,3 +82,56 @@ def test_setup_order(tmp_path, monkeypatch):
 
     assert run_setup(tmp_path, ["gpu"], True, runner, bootstrapper, fetch_code, fetch_model) == 0
     assert calls == ["config", "model", "compose", "bootstrap"]
+
+
+@pytest.mark.parametrize(
+    ("profiles", "implicit", "active"),
+    [
+        (["gpu", "service"], "", ["gpu", "service"]),
+        ([], "gpu,service", ["gpu", "service"]),
+        (["*"], "", ["service", "gpu", "cpu", "local-llm"]),
+    ],
+)
+def test_service_profile_starts_after_bootstrap(tmp_path, monkeypatch, profiles, implicit, active):
+    (tmp_path / "compose.yaml").write_bytes(Path("compose.yaml").read_bytes())
+    (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=example-key\n")
+    (tmp_path / "vendor/EnterpriseRAG-Bench").mkdir(parents=True)
+    monkeypatch.setattr("ers.stack.verify_bench_code", lambda path: None)
+    compose = ["docker", "compose", "--file", "compose.yaml", "--env-file", ".env"]
+    monkeypatch.setenv("COMPOSE_PROFILES", implicit)
+    monkeypatch.setenv("ONYX_PAT", "old-token")
+    monkeypatch.setenv("POSTGRES_PASSWORD", "change-me")
+    monkeypatch.setenv("TEI_IMAGE", "example")
+    model = tmp_path / "models" / LLAMA_MODEL_FILE
+    model.parent.mkdir()
+    model.touch()
+    calls = []
+
+    def runner(command, *, cwd, check, env, **kwargs):
+        assert cwd == tmp_path and check
+        assert env["COMPOSE_PROFILES"] == ""
+        assert not {"ONYX_PAT", "POSTGRES_PASSWORD"}.intersection(env)
+        assert env["TEI_IMAGE"] == "example"
+        if command[-2:] == ["ers-api", "ers-mcp"]:
+            assert "ONYX_PAT=reissued-token" in (cwd / ".env").read_text()
+        calls.append(command)
+        return CompletedProcess(command, 0, stdout=json.dumps(load_compose(cwd / "compose.yaml")))
+
+    def bootstrapper(path):
+        assert path == tmp_path / ".env"
+        calls.append("bootstrap")
+        with path.open("a", encoding="utf-8") as file:
+            file.write("ONYX_PAT=reissued-token\n")
+        return []
+
+    assert run_setup(tmp_path, profiles, False, runner, bootstrapper) == 0
+    flags = [arg for profile in active for arg in ("--profile", profile)]
+    base_flags = [
+        arg for profile in active if profile != "service" for arg in ("--profile", profile)
+    ]
+    assert calls == [
+        [*compose, *flags, "config", "--format", "json"],
+        [*compose, *base_flags, "up", "-d", "--wait"],
+        "bootstrap",
+        [*compose, *flags, "up", "-d", "--build", "--wait", "ers-api", "ers-mcp"],
+    ]

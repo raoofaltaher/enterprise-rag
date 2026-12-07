@@ -2,7 +2,7 @@ import httpx2
 import pytest
 
 from ers.onyx_admin import OnyxAdmin, OnyxAdminError, anthropic_provider_body
-from ers.onyx_client import OnyxAuthError, OnyxClient
+from ers.onyx_client import OnyxAuthError, OnyxClient, OnyxError
 
 
 @pytest.mark.parametrize("status", [401, 403])
@@ -13,6 +13,30 @@ def test_auth_error_explains_token_problem(status):
         pytest.raises(OnyxAuthError, match="personal access token"),
     ):
         OnyxClient("http://onyx.test/api", "example-token", http).list_ingested_ids()
+
+
+def test_invalid_admin_endpoint_raises_a_safe_client_error():
+    def handle(request):
+        pytest.fail("An invalid endpoint should never reach the transport")
+
+    with (
+        httpx2.Client(transport=httpx2.MockTransport(handle)) as http,
+        pytest.raises(OnyxAdminError, match="InvalidURL"),
+    ):
+        OnyxAdmin("http://onyx.test:invalid", "example-token", http).active_models()
+
+
+def test_invalid_search_endpoint_raises_a_safe_client_error():
+    def handle(request):
+        pytest.fail("An invalid endpoint should never reach the transport")
+
+    with (
+        httpx2.Client(transport=httpx2.MockTransport(handle)) as http,
+        pytest.raises(OnyxError, match="InvalidURL"),
+    ):
+        OnyxClient("http://onyx.test:invalid", "example-token", http).search(
+            "q", run_query_expansion=False, num_docs_fed_to_llm_selection=None
+        )
 
 
 @pytest.mark.parametrize(
