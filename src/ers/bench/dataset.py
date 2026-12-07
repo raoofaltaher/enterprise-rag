@@ -4,9 +4,12 @@ import subprocess
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from huggingface_hub import hf_hub_download
 from pyarrow import parquet
+
+from ers._files import write_text_atomically
 
 SLICE_SOURCES = ("google_drive", "confluence")
 RETRIEVAL_EXCLUDED = ("high_level", "info_not_found")
@@ -127,7 +130,7 @@ def build_corpus(slice_ids: set[str], required_ids: set[str], size: int, seed: i
 
 def write_corpus_ids(path: Path, ids: Sequence[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(f"{doc_id}\n" for doc_id in ids), encoding="utf-8", newline="\n")
+    write_text_atomically(path, "".join(f"{doc_id}\n" for doc_id in ids))
 
 
 def read_corpus_ids(path: Path) -> list[str]:
@@ -150,10 +153,31 @@ def sparse_checkout_commands(target: Path) -> list[list[str]]:
     ]
 
 
+def verify_bench_code(target: Path) -> None:
+    required = [target / entry.strip("/") for entry in BENCH_SPARSE_PATHS]
+    if not (target / ".git").exists() or not all(path.exists() for path in required):
+        raise ValueError(f"Incomplete benchmark checkout at {target}")
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(target), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError:
+        raise ValueError(f"Cannot read benchmark revision at {target}") from None
+    if result.stdout.strip() != BENCH_COMMIT:
+        raise ValueError(f"Benchmark checkout at {target} must be at {BENCH_COMMIT}")
+
+
 def fetch_bench_code(target: Path = BENCH_DIR) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
-    for command in sparse_checkout_commands(target):
-        subprocess.run(command, check=True)
+    with TemporaryDirectory(prefix=".bench-", dir=target.parent) as temporary:
+        checkout = Path(temporary) / target.name
+        for command in sparse_checkout_commands(checkout):
+            subprocess.run(command, check=True)
+        verify_bench_code(checkout)
+        checkout.rename(target)
     return target
 
 
