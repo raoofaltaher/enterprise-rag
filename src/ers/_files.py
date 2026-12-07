@@ -10,7 +10,7 @@ def write_text_atomically(path: Path, text: str) -> None:
             encoding="utf-8",
             newline="\n",
             dir=path.parent,
-            prefix=f".{path.name}.",
+            prefix=f".{path.name.lstrip('.')}.tmp-",
             delete=False,
         ) as file:
             staged = Path(file.name)

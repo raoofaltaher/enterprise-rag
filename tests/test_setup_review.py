@@ -32,7 +32,9 @@ def test_set_env_value_keeps_original_when_replacement_fails(tmp_path, monkeypat
     path = tmp_path / ".env"
     path.write_text("A=old\n")
 
-    def fail(*args):
+    def fail(staged, destination):
+        assert Path(staged).name.startswith(".env.")
+        assert Path(staged).parent == Path(destination).parent
         raise PermissionError("example")
 
     monkeypatch.setattr(os, "replace", fail)
