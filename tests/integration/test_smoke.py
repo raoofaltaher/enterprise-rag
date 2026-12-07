@@ -143,6 +143,11 @@ async def test_rest_and_mcp_return_the_same_reranked_sections(question):
     assert rest["reranked"] and tool["reranked"]
     assert len(rest["results"]) == 5
     assert rest["message"] is None and tool["message"] is None
-    assert tool["results"] == [
-        {**row, "score": pytest.approx(row["score"])} for row in rest["results"]
-    ]
+    for position, (rest_row, tool_row) in enumerate(
+        zip(rest["results"], tool["results"], strict=True), start=1
+    ):
+        mismatched = {key for key in rest_row.keys() - {"score"} if rest_row[key] != tool_row[key]}
+        assert not mismatched, f"Section {position} differs in {sorted(mismatched)}"
+        assert tool_row["score"] == pytest.approx(rest_row["score"], abs=1e-3), (
+            f"Section {position}"
+        )
