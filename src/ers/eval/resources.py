@@ -56,6 +56,23 @@ def docker_stats_lines() -> list[str]:
     return _docker_output("stats", "--no-stream", "--format", "{{json .}}").splitlines()
 
 
+@dataclass(frozen=True)
+class ContainerState:
+    id: str
+    restarts: int
+    oom_killed: bool
+    running: bool
+
+
+def container_states(names: Sequence[str]) -> dict[str, ContainerState]:
+    fields = (
+        '{"id":{{json .Id}},"restarts":{{.RestartCount}},'
+        '"oom_killed":{{.State.OOMKilled}},"running":{{.State.Running}}}'
+    )
+    rows = _docker_output("inspect", "--format", fields, *names).splitlines()
+    return {name: ContainerState(**json.loads(row)) for name, row in zip(names, rows, strict=True)}
+
+
 def docker_inspect_oom(name: str) -> str:
     return _docker_output("inspect", "--format", "{{.State.OOMKilled}}", name)
 
