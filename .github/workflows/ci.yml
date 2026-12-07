@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: cp .env.example .env
-      - run: docker compose --profile gpu --profile cpu --profile local-llm config -q
+      - run: docker compose --profile gpu --profile cpu --profile local-llm --profile service config -q
   secrets:
     runs-on: ubuntu-latest
     steps:

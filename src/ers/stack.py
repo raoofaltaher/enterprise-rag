@@ -34,8 +34,11 @@ SECRET_SERVICES = {
     "relational_db": frozenset({"POSTGRES_PASSWORD"}),
     "opensearch": frozenset({"OPENSEARCH_ADMIN_PASSWORD"}),
     "object-store": frozenset({"S3_AWS_ACCESS_KEY_ID", "S3_AWS_SECRET_ACCESS_KEY"}),
+    "ers-api": frozenset({"ONYX_PAT"}),
+    "ers-mcp": frozenset({"ONYX_PAT"}),
 }
-_SECRET_REFERENCE = re.compile(r"(?<!\$)\$\{(" + "|".join(LOCAL_SECRETS) + r")(?=[}:?+\-])")
+_SECRET_NAMES = frozenset((*LOCAL_SECRETS, "ONYX_PAT", "ONYX_ADMIN_PASSWORD", "ANTHROPIC_API_KEY"))
+_SECRET_REFERENCE = re.compile(r"(?<!\$)\$\{?([A-Za-z_]\w*)")
 _ENV_ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*)$")
 
 
@@ -150,7 +153,10 @@ def compose_problems(doc: Mapping[str, Any]) -> list[str]:
                 capped.append(name)
                 cpus += cpu_limit
                 memory += memory_limit
-        references = set(_SECRET_REFERENCE.findall(yaml.safe_dump(dict(service))))
+        environment = service.get("environment") or {}
+        env_keys = {entry.split("=", 1)[0] for entry in environment}
+        interpolated = set(_SECRET_REFERENCE.findall(yaml.safe_dump(dict(service))))
+        references = (env_keys | interpolated) & _SECRET_NAMES
         for key in sorted(references - SECRET_SERVICES.get(name, frozenset())):
             problems.append(f"{name}: {key} is not allowed")
     names = ", ".join(capped)
@@ -211,11 +217,11 @@ def run_setup(
     active_profiles = list(dict.fromkeys(profiles))
     if local_llm and "local-llm" not in active_profiles:
         active_profiles.append("local-llm")
-    up = compose_up_command(active_profiles)
-    compose = [*up[:2], "--file", "compose.yaml", "--env-file", ".env", *up[2:-3]]
+    compose = ["docker", "compose", "--file", "compose.yaml", "--env-file", ".env"]
+    selected = [*compose, *compose_up_command(active_profiles)[2:-3]]
     try:
         rendered = runner(
-            [*compose, "config", "--format", "json"],
+            [*selected, "config", "--format", "json"],
             cwd=root,
             check=True,
             capture_output=True,
@@ -248,9 +254,19 @@ def run_setup(
             else:
                 fetch_model()
 
-    print("Start Compose services", flush=True)
-    runner([*compose, *up[-3:]], cwd=root, check=True)
+    print("Start Onyx and optional model services", flush=True)
+    base_profiles = [profile for profile in active_profiles if profile != "service"]
+    runner([*compose, *compose_up_command(base_profiles)[2:]], cwd=root, check=True)
+
     print("Configure Onyx", flush=True)
     for line in bootstrapper(env_path):
         print(f"  {line}")
+
+    if "service" in active_profiles:
+        print("Start reranked search services", flush=True)
+        runner(
+            [*selected, "up", "-d", "--build", "--wait", "ers-api", "ers-mcp"],
+            cwd=root,
+            check=True,
+        )
     return 0
