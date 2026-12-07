@@ -43,10 +43,11 @@ def test_setup_stops_on_policy_problem(tmp_path, capsys):
     assert "3700:80" in capsys.readouterr().out
 
 
-def test_setup_order(tmp_path):
+def test_setup_order(tmp_path, monkeypatch):
     (tmp_path / "compose.yaml").write_bytes(Path("compose.yaml").read_bytes())
     (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=example-key\n")
     (tmp_path / "vendor/EnterpriseRAG-Bench").mkdir(parents=True)
+    monkeypatch.setattr("ers.stack.verify_bench_code", lambda path: None)
     calls = []
 
     def fetch_code():

@@ -13,7 +13,7 @@ import yaml
 from huggingface_hub import hf_hub_download
 
 from ers._files import write_text_atomically
-from ers.bench.dataset import BENCH_DIR, fetch_bench_code
+from ers.bench.dataset import BENCH_DIR, fetch_bench_code, verify_bench_code
 from ers.onyx_admin import bootstrap
 
 PLACEHOLDER = "change-me"
@@ -231,7 +231,9 @@ def run_setup(
 
     print("Check benchmark checkout", flush=True)
     bench_path = root / BENCH_DIR
-    if not bench_path.exists():
+    if bench_path.exists():
+        verify_bench_code(bench_path)
+    else:
         if fetch_code is fetch_bench_code:
             fetch_bench_code(bench_path)
         else:
