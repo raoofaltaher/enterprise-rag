@@ -4,7 +4,7 @@ from subprocess import CompletedProcess
 
 import pytest
 
-from ers.stack import compose_up_command, load_compose, run_setup
+from ers.stack import LLAMA_MODEL_FILE, compose_up_command, load_compose, run_setup
 
 
 def test_compose_up_command():
@@ -84,8 +84,15 @@ def test_setup_order(tmp_path, monkeypatch):
     assert calls == ["config", "model", "compose", "bootstrap"]
 
 
-@pytest.mark.parametrize("profiles, implicit", [(["gpu", "service"], ""), ([], "gpu,service")])
-def test_service_profile_starts_after_bootstrap(tmp_path, monkeypatch, profiles, implicit):
+@pytest.mark.parametrize(
+    ("profiles", "implicit", "active"),
+    [
+        (["gpu", "service"], "", ["gpu", "service"]),
+        ([], "gpu,service", ["gpu", "service"]),
+        (["*"], "", ["service", "gpu", "cpu", "local-llm"]),
+    ],
+)
+def test_service_profile_starts_after_bootstrap(tmp_path, monkeypatch, profiles, implicit, active):
     (tmp_path / "compose.yaml").write_bytes(Path("compose.yaml").read_bytes())
     (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=example-key\n")
     (tmp_path / "vendor/EnterpriseRAG-Bench").mkdir(parents=True)
@@ -95,6 +102,9 @@ def test_service_profile_starts_after_bootstrap(tmp_path, monkeypatch, profiles,
     monkeypatch.setenv("ONYX_PAT", "old-token")
     monkeypatch.setenv("POSTGRES_PASSWORD", "change-me")
     monkeypatch.setenv("TEI_IMAGE", "example")
+    model = tmp_path / "models" / LLAMA_MODEL_FILE
+    model.parent.mkdir()
+    model.touch()
     calls = []
 
     def runner(command, *, cwd, check, env, **kwargs):
@@ -115,21 +125,13 @@ def test_service_profile_starts_after_bootstrap(tmp_path, monkeypatch, profiles,
         return []
 
     assert run_setup(tmp_path, profiles, False, runner, bootstrapper) == 0
+    flags = [arg for profile in active for arg in ("--profile", profile)]
+    base_flags = [
+        arg for profile in active if profile != "service" for arg in ("--profile", profile)
+    ]
     assert calls == [
-        [*compose, "--profile", "gpu", "--profile", "service", "config", "--format", "json"],
-        [*compose, "--profile", "gpu", "up", "-d", "--wait"],
+        [*compose, *flags, "config", "--format", "json"],
+        [*compose, *base_flags, "up", "-d", "--wait"],
         "bootstrap",
-        [
-            *compose,
-            "--profile",
-            "gpu",
-            "--profile",
-            "service",
-            "up",
-            "-d",
-            "--build",
-            "--wait",
-            "ers-api",
-            "ers-mcp",
-        ],
+        [*compose, *flags, "up", "-d", "--build", "--wait", "ers-api", "ers-mcp"],
     ]
