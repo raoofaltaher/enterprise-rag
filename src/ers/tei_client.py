@@ -13,7 +13,7 @@ class TeiClient:
         self, base_url: str, http: httpx2.Client | None = None, timeout_s: float = 30.0
     ) -> None:
         self._base = base_url.rstrip("/")
-        self._http = http if http is not None else httpx2.Client()
+        self._http = http if http is not None else httpx2.Client(trust_env=False)
         self._owns_client = http is None
         self._timeout_s = timeout_s
 
