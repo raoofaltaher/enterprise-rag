@@ -72,6 +72,17 @@ def test_connection_error_raises():
         TeiClient("http://tei.test", http=http).rerank("q", ["a"])
 
 
+def test_invalid_endpoint_raises_a_safe_client_error():
+    def handle(request):
+        pytest.fail("An invalid endpoint should never reach the transport")
+
+    with (
+        httpx2.Client(transport=httpx2.MockTransport(handle)) as http,
+        pytest.raises(TeiError, match="InvalidURL"),
+    ):
+        TeiClient("http://tei.test:invalid", http=http).rerank("q", ["a"])
+
+
 def test_empty_texts_returns_empty_without_call():
     def handle(request):
         pytest.fail("TEI should not be called for zero passages")

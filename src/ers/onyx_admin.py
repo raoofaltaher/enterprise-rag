@@ -116,7 +116,7 @@ def create_token(
             )
             _check(created, "Create Onyx token", email, password)
             token = created.json()["token"]
-    except httpx2.RequestError as error:
+    except (httpx2.RequestError, httpx2.InvalidURL) as error:
         raise OnyxAdminError(f"Onyx token request failed: {type(error).__name__}") from None
     except (KeyError, TypeError, ValueError):
         raise OnyxAdminError("Onyx returned an invalid token response") from None
@@ -139,7 +139,7 @@ class OnyxAdmin:
                 return self.http.request(method, url, headers=headers, **kwargs)
             with httpx2.Client(timeout=_TIMEOUT, trust_env=False) as client:
                 return client.request(method, url, headers=headers, **kwargs)
-        except httpx2.RequestError as error:
+        except (httpx2.RequestError, httpx2.InvalidURL) as error:
             raise OnyxAdminError(f"{method} {path}: {type(error).__name__}") from None
 
     def token_works(self) -> bool:
