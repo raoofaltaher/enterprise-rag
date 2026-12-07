@@ -1,7 +1,6 @@
 import time
-from collections import deque
 from collections.abc import Callable, Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 
 from ers.bench.dataset import BenchDocument
@@ -31,18 +30,20 @@ def load_documents(
         raise ValueError("Concurrency must be positive")
     existing = client.list_ingested_ids()
     report = LoadReport()
-    pending = deque()
+    pending: dict[Future[None], str] = {}
 
     def collect() -> None:
-        doc_id, future = pending.popleft()
-        try:
-            future.result()
-        except OnyxAuthError:
-            raise
-        except OnyxError as error:
-            report.failed.append((doc_id, str(error)))
-        else:
-            report.sent += 1
+        completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for future in completed:
+            doc_id = pending.pop(future)
+            try:
+                future.result()
+            except OnyxAuthError:
+                raise
+            except OnyxError as error:
+                report.failed.append((doc_id, str(error)))
+            else:
+                report.sent += 1
 
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         try:
@@ -52,16 +53,15 @@ def load_documents(
                 elif not doc.content or not doc.content.strip():
                     report.skipped_empty += 1
                 else:
-                    pending.append(
-                        (doc.doc_id, pool.submit(client.ingest, to_ingest_document(doc)))
-                    )
+                    pending[pool.submit(client.ingest, to_ingest_document(doc))] = doc.doc_id
                     if len(pending) == concurrency:
                         collect()
             while pending:
                 collect()
         finally:
-            for _, future in pending:
+            for future in pending:
                 future.cancel()
+    report.failed.sort()
     return report
 
 
