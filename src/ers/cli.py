@@ -26,10 +26,10 @@ from ers.bench.dataset import (
 )
 from ers.bench.loader import load_documents, prune_documents, wait_until_searchable
 from ers.config import MissingSettingError, Settings, load_settings
-from ers.onyx_admin import OnyxAdminError
+from ers.onyx_admin import HAIKU, LOCAL, OnyxAdmin, OnyxAdminError
 from ers.onyx_client import OnyxClient, OnyxError
 from ers.pipeline import Pipeline
-from ers.setups import SERVICE_SETUP, SETUPS, Reranker, get_setup
+from ers.setups import SERVICE_SETUP, SETUPS, OnyxLlm, Reranker, get_setup
 from ers.stack import run_setup
 from ers.tei_client import TeiClient
 
@@ -182,9 +182,23 @@ def build_pipeline(settings: Settings) -> Pipeline:
 
 def _search(args: argparse.Namespace) -> int:
     request = SearchRequest(query=args.query, top_k=args.top_k)
-    with build_pipeline(load_settings()) as pipeline:
-        result = pipeline.search(request.query, get_setup(args.setup), request.top_k)
-    print(json.dumps(result.to_payload(request.top_k)))
+    settings = load_settings()
+    setup = get_setup(args.setup)
+    if setup.onyx_llm is not OnyxLlm.NONE:
+        target = LOCAL if setup.onyx_llm is OnyxLlm.LOCAL else HAIKU
+        text_model, selection_model = OnyxAdmin(
+            settings.onyx_url, settings.onyx_pat
+        ).active_models()
+        if (text_model, selection_model) != (target.model_name, target.model_name):
+            raise OnyxAdminError(
+                f"{setup.name} requires {target.model_name}. "
+                f"Onyx currently uses {text_model} for text and {selection_model} for selection."
+            )
+    with build_pipeline(settings) as pipeline:
+        result = pipeline.search(request.query, setup, request.top_k)
+    print(
+        json.dumps(result.to_payload(request.top_k) | {"selection_failed": result.selection_failed})
+    )
     return 0
 
 
