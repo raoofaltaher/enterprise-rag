@@ -41,6 +41,7 @@ from ers.eval.resources import (
     ResourceSampler,
     ResourceSummary,
     container_states,
+    docker_stats_lines,
     oom_killed_containers,
 )
 from ers.eval.runner import (
@@ -228,7 +229,7 @@ def run_retrieval(
     runs: int | None,
     admin: OnyxAdmin,
     pipeline: Pipeline,
-    sampler_factory: Callable[[], ResourceSampler] = ResourceSampler,
+    sampler_factory: Callable[[], ResourceSampler] | None = None,
     oom_check: Callable[[Sequence[str]], list[str]] = oom_killed_containers,
     *,
     state_reader: Callable[[Sequence[str]], dict[str, ContainerState]] = container_states,
@@ -281,7 +282,12 @@ def run_retrieval(
                     f"{setup.name}: {len(questions)} questions, {run_count} measured runs",
                     flush=True,
                 )
-                with sampler_factory() as sampler:
+                sampler_context = (
+                    ResourceSampler(read_lines=partial(docker_stats_lines, required))
+                    if sampler_factory is None
+                    else sampler_factory()
+                )
+                with sampler_context as sampler:
                     records = run_setup(
                         pipeline,
                         setup,
