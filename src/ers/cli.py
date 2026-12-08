@@ -26,6 +26,7 @@ from ers.bench.dataset import (
 )
 from ers.bench.loader import load_documents, prune_documents, wait_until_searchable
 from ers.config import MissingSettingError, Settings, load_settings
+from ers.eval.judge import JudgeError
 from ers.eval.runner import WrongModelError, require_expected_llm
 from ers.onyx_admin import LOCAL_MODEL, OnyxAdmin, OnyxAdminError
 from ers.onyx_client import OnyxClient, OnyxError
@@ -108,7 +109,19 @@ def build_parser() -> argparse.ArgumentParser:
     retrieval.add_argument("--runs", type=_positive_int)
     retrieval.set_defaults(handler=_eval_retrieval)
 
-    report = commands.add_parser("report", help="Write the saved retrieval results")
+    for name, help_text, handler in (
+        ("answers", "Generate answers from saved retrieval runs", _eval_answers),
+        ("judge", "Score saved answers with the benchmark", _eval_judge),
+    ):
+        answer_command = eval_commands.add_parser(name, help=help_text)
+        answer_command.add_argument(
+            "--setups",
+            type=_setup_names,
+            default=[setup.name for setup in SETUPS if setup.answer_run],
+        )
+        answer_command.set_defaults(handler=handler)
+
+    report = commands.add_parser("report", help="Write the saved benchmark results")
     report.set_defaults(handler=_report)
     return parser
 
@@ -253,6 +266,23 @@ def _eval_retrieval(args: argparse.Namespace) -> int:
         return run_retrieval(settings, args.setups, args.runs, admin, pipeline)
 
 
+def _eval_answers(args: argparse.Namespace) -> int:
+    from anthropic import Anthropic
+
+    from ers.eval.commands import run_answer_evaluation
+
+    settings = load_settings(require_anthropic=True, require_onyx=False)
+    with Anthropic(api_key=settings.anthropic_api_key) as client:
+        return run_answer_evaluation(settings, args.setups, client)
+
+
+def _eval_judge(args: argparse.Namespace) -> int:
+    from ers.eval.commands import run_judge_evaluation
+
+    settings = load_settings(require_anthropic=True, require_onyx=False)
+    return run_judge_evaluation(settings, args.setups)
+
+
 def _report(_: argparse.Namespace) -> int:
     from ers.eval.commands import run_report
 
@@ -269,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return handler(args)
     except (
+        JudgeError,
         MissingSettingError,
         OnyxAdminError,
         OnyxError,

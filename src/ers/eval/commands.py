@@ -7,6 +7,9 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from anthropic import Anthropic
 
 from ers._files import write_text_atomically
 from ers.bench.dataset import (
@@ -28,7 +31,17 @@ from ers.bench.dataset import (
     verify_bench_code,
 )
 from ers.config import Settings
+from ers.eval.answers import ANSWER_MODEL, ANSWER_SYSTEM_PROMPT, AnswerRunSummary, run_answers
+from ers.eval.judge import (
+    JUDGE_MODEL,
+    JUDGE_PARALLELISM,
+    JUDGE_REQUIREMENTS_CUTOFF,
+    JudgeSummary,
+    _judge_summary,
+    run_judge,
+)
 from ers.eval.report import (
+    render_answers_markdown,
     render_retrieval_markdown,
     summarize_setup,
     verdict_from_records,
@@ -41,6 +54,7 @@ from ers.eval.resources import (
     ResourceSampler,
     ResourceSummary,
     container_states,
+    docker_stats_lines,
     oom_killed_containers,
 )
 from ers.eval.runner import (
@@ -228,7 +242,7 @@ def run_retrieval(
     runs: int | None,
     admin: OnyxAdmin,
     pipeline: Pipeline,
-    sampler_factory: Callable[[], ResourceSampler] = ResourceSampler,
+    sampler_factory: Callable[[], ResourceSampler] | None = None,
     oom_check: Callable[[Sequence[str]], list[str]] = oom_killed_containers,
     *,
     state_reader: Callable[[Sequence[str]], dict[str, ContainerState]] = container_states,
@@ -281,7 +295,12 @@ def run_retrieval(
                     f"{setup.name}: {len(questions)} questions, {run_count} measured runs",
                     flush=True,
                 )
-                with sampler_factory() as sampler:
+                sampler_context = (
+                    ResourceSampler(read_lines=partial(docker_stats_lines, required))
+                    if sampler_factory is None
+                    else sampler_factory()
+                )
+                with sampler_context as sampler:
                     records = run_setup(
                         pipeline,
                         setup,
@@ -307,6 +326,8 @@ def run_retrieval(
                         flush=True,
                     )
                     return 1
+                if setup.onyx_llm is not OnyxLlm.NONE:
+                    require_expected_llm(setup, *admin.active_models(), LOCAL_MODEL)
                 resources = sampler.summary()
                 missing = [
                     name
@@ -380,6 +401,124 @@ def _read_setup(
     return records, resources, manifest, digest
 
 
+def _answer_setups(names: Sequence[str]) -> list[Setup]:
+    setups = [get_setup(name) for name in names]
+    selected = [setup for setup in setups if setup.answer_run]
+    if not selected or len(set(names)) != len(names):
+        raise ValueError("Select distinct setups that support answer evaluation")
+    return selected
+
+
+def run_answer_evaluation(settings: Settings, setup_names: Sequence[str], client: Anthropic) -> int:
+    setups = _answer_setups(setup_names)
+    evaluation = load_evaluation_questions(settings)
+    provenance = _benchmark_provenance(evaluation)
+    revision = _git_revision()
+    prompt_digest = hashlib.sha256(ANSWER_SYSTEM_PROMPT.encode("utf-8")).hexdigest()
+    directory = settings.results_dir / "answers"
+    directory.mkdir(parents=True, exist_ok=True)
+
+    for setup in setups:
+        records_path = settings.results_dir / "runs" / f"{setup.name}.jsonl"
+        records, _, _, retrieval_digest = _read_setup(
+            records_path, setup, evaluation.for_answers, provenance
+        )
+        output = directory / f"{setup.name}.jsonl"
+        print(f"{setup.name}: generating {len(evaluation.for_answers)} answers", flush=True)
+        with TemporaryDirectory(dir=directory) as staging:
+            staged = Path(staging) / output.name
+            summary = run_answers(client, setup.name, evaluation.for_answers, records, staged)
+            manifest = {
+                "summary": asdict(summary),
+                "answers_sha256": hashlib.sha256(staged.read_bytes()).hexdigest(),
+                "retrieval_sha256": retrieval_digest,
+                "questions_sha256": provenance["questions_sha256"],
+                "answer_model": ANSWER_MODEL,
+                "prompt_sha256": prompt_digest,
+                "repo_commit": revision,
+            }
+            staged.replace(output)
+            write_manifest(output.with_suffix(".meta.json"), manifest)
+        print(
+            f"{setup.name}: {summary.answered} answered, {summary.refused} refused, "
+            f"{summary.failed} failed",
+            flush=True,
+        )
+    return 0
+
+
+def _read_saved_answer(
+    path: Path, setup: str, provenance: dict, retrieval_digest: str
+) -> tuple[AnswerRunSummary, bytes, dict]:
+    contents = path.read_bytes()
+    try:
+        meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+        summary = AnswerRunSummary(**meta["summary"])
+        expected = {
+            "answers_sha256": hashlib.sha256(contents).hexdigest(),
+            "retrieval_sha256": retrieval_digest,
+            "questions_sha256": provenance["questions_sha256"],
+            "answer_model": ANSWER_MODEL,
+            "prompt_sha256": hashlib.sha256(ANSWER_SYSTEM_PROMPT.encode("utf-8")).hexdigest(),
+        }
+        if (
+            summary.setup != setup
+            or any(meta.get(key) != value for key, value in expected.items())
+            or summary.answered + summary.failed + summary.refused != provenance["answer_questions"]
+        ):
+            raise ValueError
+    except (OSError, KeyError, TypeError, ValueError):
+        raise ValueError(f"Saved answers do not match the benchmark inputs for {setup}") from None
+    return summary, contents, meta
+
+
+def _judge_provenance(answer_digest: str) -> dict:
+    return {
+        "answers_sha256": answer_digest,
+        "judge_model": JUDGE_MODEL,
+        "requirements_cutoff": JUDGE_REQUIREMENTS_CUTOFF,
+        "parallelism": JUDGE_PARALLELISM,
+    }
+
+
+def run_judge_evaluation(settings: Settings, setup_names: Sequence[str]) -> int:
+    setups = _answer_setups(setup_names)
+    evaluation = load_evaluation_questions(settings)
+    provenance = _benchmark_provenance(evaluation)
+    revision = _git_revision()
+    directory = settings.results_dir / "judge"
+    directory.mkdir(parents=True, exist_ok=True)
+    for setup in setups:
+        records = settings.results_dir / "runs" / f"{setup.name}.jsonl"
+        retrieval_digest = hashlib.sha256(records.read_bytes()).hexdigest()
+        answers = settings.results_dir / "answers" / f"{setup.name}.jsonl"
+        _, contents, meta = _read_saved_answer(answers, setup.name, provenance, retrieval_digest)
+        print(f"{setup.name}: scoring {len(evaluation.for_answers)} answers", flush=True)
+        with TemporaryDirectory(dir=directory) as staging:
+            snapshot = Path(staging) / answers.name
+            snapshot.write_bytes(contents)
+            scored_path = snapshot.with_suffix(".json")
+            summary = run_judge(
+                BENCH_DIR,
+                snapshot,
+                BENCH_DIR / "questions.jsonl",
+                scored_path,
+                expected_answers=len(evaluation.for_answers),
+            )
+            scores = json.loads(scored_path.read_text(encoding="utf-8"))
+            scores["provenance"] = {
+                **_judge_provenance(meta["answers_sha256"]),
+                "repo_commit": revision,
+            }
+            write_manifest(scored_path, scores)
+            score_digest = hashlib.sha256(scored_path.read_bytes()).hexdigest()
+            destination = directory / scored_path.name
+            scored_path.replace(destination)
+            write_text_atomically(destination.with_suffix(".sha256"), f"{score_digest}\n")
+        print(f"{setup.name}: scored {summary.questions} answers", flush=True)
+    return 0
+
+
 def _combined_manifest(manifests: dict[str, dict], runs_per_setup: dict[str, int]) -> dict:
     first = next(iter(manifests.values()))
     shared = {
@@ -408,6 +547,50 @@ def _combined_manifest(manifests: dict[str, dict], runs_per_setup: dict[str, int
         "setup_run_dates": dates,
         "runs_per_setup": runs_per_setup,
     }
+
+
+def _read_answer_scores(
+    directory: Path, provenance: dict, retrieval_digests: dict[str, str]
+) -> tuple[list[tuple[AnswerRunSummary, JudgeSummary]], dict]:
+    rows = []
+    artifacts = {}
+    for setup in SETUPS:
+        path = directory / "judge" / f"{setup.name}.json"
+        if not setup.answer_run or not path.is_file():
+            continue
+        if setup.name not in retrieval_digests:
+            raise ValueError(f"Saved scores require the retrieval results for {setup.name}")
+
+        answer_path = directory / "answers" / f"{setup.name}.jsonl"
+        answer, _, meta = _read_saved_answer(
+            answer_path, setup.name, provenance, retrieval_digests[setup.name]
+        )
+        raw = path.read_bytes()
+        score_digest = hashlib.sha256(raw).hexdigest()
+        try:
+            recorded_digest = path.with_suffix(".sha256").read_text(encoding="ascii").strip()
+        except (OSError, ValueError):
+            raise ValueError(
+                f"No usable score digest for {setup.name}. Run ers eval judge."
+            ) from None
+        if score_digest != recorded_digest:
+            raise ValueError(f"Saved scores do not match the recorded output for {setup.name}")
+        scores = json.loads(raw)
+        judge = _judge_summary(scores)
+        binding = scores.get("provenance")
+        expected = _judge_provenance(meta["answers_sha256"])
+        if (
+            not isinstance(binding, dict)
+            or any(binding.get(key) != value for key, value in expected.items())
+            or judge.questions != provenance["answer_questions"]
+        ):
+            raise ValueError(f"Saved scores do not match the answer run for {setup.name}")
+        rows.append((answer, judge))
+        artifacts[setup.name] = {
+            "answer": meta,
+            "judge": {**binding, "scores_sha256": score_digest},
+        }
+    return rows, artifacts
 
 
 def run_report(settings: Settings) -> int:
@@ -441,9 +624,22 @@ def run_report(settings: Settings) -> int:
     manifest["report_repo_commit"] = _git_revision()
     verdict = verdict_from_records(records, summaries, expected)
     table = render_retrieval_markdown(list(summaries.values()), resources, verdict, manifest)
+    answer_rows, answer_artifacts = _read_answer_scores(settings.results_dir, provenance, digests)
+    if answer_rows:
+        manifest["answer_evaluation"] = {
+            "retrieval_run": 1,
+            "answer_model": ANSWER_MODEL,
+            "judge_model": JUDGE_MODEL,
+            "artifacts": answer_artifacts,
+        }
+        answer_table = render_answers_markdown(answer_rows, manifest)
+        write_text_atomically(settings.results_dir / "answers.md", answer_table)
+        print(f"Saved the answer report for {len(answer_rows)} setups in {settings.results_dir}")
     write_text_atomically(settings.results_dir / "retrieval.md", table)
     write_setups_csv(settings.results_dir / "setups.csv", list(summaries.values()))
     write_query_scores(settings.results_dir / "runs" / "query-scores.csv", records, expected)
     write_manifest(settings.results_dir / "run-manifest.json", manifest)
+    if not answer_rows:
+        (settings.results_dir / "answers.md").unlink(missing_ok=True)
     print(f"Saved the retrieval report for {len(summaries)} setups in {settings.results_dir}")
     return 0

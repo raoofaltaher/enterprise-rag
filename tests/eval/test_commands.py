@@ -240,6 +240,21 @@ def test_wrong_active_haiku_model_stops_before_search(settings, capsys):
     assert all(call[0] != "search" for call in calls)
 
 
+def test_model_change_during_measurement_stops_before_publishing(settings, capsys):
+    calls = []
+    admin = FakeAdmin(calls)
+
+    class ChangingPipeline(FakePipeline):
+        def search(self, query, setup, top_k):
+            result = super().search(query, setup, top_k)
+            admin.model = LOCAL
+            return result
+
+    assert run(settings, ["S3"], admin, ChangingPipeline(calls)) == 1
+    assert f"text={LOCAL.model_name}" in capsys.readouterr().out
+    assert not list((settings.results_dir / "runs").glob("S3.*"))
+
+
 def test_no_local_run_when_the_switch_has_no_effect(settings, capsys):
     calls = []
     admin = FakeAdmin(calls, switch_works=False)
@@ -305,3 +320,139 @@ def test_report_rejects_stale_metadata_after_a_partial_write(settings):
         records.write("\n")
     with pytest.raises(ValueError, match="S2"):
         run_report(settings)
+
+
+def test_answer_evaluation_uses_verified_saved_retrieval(settings, monkeypatch):
+    from ers.eval.answers import AnswerOutput
+    from ers.eval.commands import run_answer_evaluation
+
+    calls = []
+    assert run(settings, ["S1", "S2-cpu"], FakeAdmin(calls), FakePipeline(calls), runs=1) == 0
+    saved_calls = tuple(calls)
+
+    def answer(client, question, sections):
+        assert sections == [{"document_id": "a", "title": "Title", "content": "Body"}]
+        return AnswerOutput(f"{question} [1]", 10, 2, "end_turn")
+
+    monkeypatch.setattr("ers.eval.answers.generate_answer", answer)
+    assert run_answer_evaluation(settings, ["S1", "S2-cpu"], object()) == 0
+    assert tuple(calls) == saved_calls
+    target = settings.results_dir / "answers"
+    assert sorted(path.name for path in target.iterdir()) == ["S1.jsonl", "S1.meta.json"]
+    rows = [
+        json.loads(line) for line in (target / "S1.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [row["question_id"] for row in rows] == ["q", "z"]
+    assert [row["document_ids"] for row in rows] == [["a"], ["a"]]
+    meta = json.loads((target / "S1.meta.json").read_text(encoding="utf-8"))
+    recorded = settings.results_dir / "runs" / "S1.meta.json"
+    assert (
+        meta["retrieval_sha256"]
+        == json.loads(recorded.read_text(encoding="utf-8"))["records_sha256"]
+    )
+    assert meta["summary"]["answered"] == 2
+    assert meta["summary"]["input_tokens"] == 20
+
+
+@pytest.fixture
+def saved_answers(settings, monkeypatch):
+    from ers.eval.answers import AnswerOutput
+    from ers.eval.commands import run_answer_evaluation
+
+    calls = []
+    assert run(settings, ["S1"], FakeAdmin(calls), FakePipeline(calls), runs=1) == 0
+    monkeypatch.setattr(
+        "ers.eval.answers.generate_answer",
+        lambda *args: AnswerOutput("Answer [1]", 9, 3, "end_turn"),
+    )
+    assert run_answer_evaluation(settings, ["S1"], object()) == 0
+    return settings.results_dir / "answers" / "S1.jsonl"
+
+
+@pytest.fixture
+def saved_scores(settings, saved_answers, monkeypatch):
+    from ers.eval.commands import run_judge_evaluation
+    from ers.eval.judge import JudgeSummary
+
+    def judge(bench_dir, staged_answers, questions, output, expected_answers):
+        assert (bench_dir.name, questions.name) == ("EnterpriseRAG-Bench", "questions.jsonl")
+        assert staged_answers != saved_answers
+        assert staged_answers.read_bytes() == saved_answers.read_bytes()
+        assert expected_answers == 2
+        score = {
+            "completed_questions": 2,
+            "average_correctness_pct": 100.0,
+            "average_completeness_pct": 90.0,
+            "average_recall_pct": 100.0,
+            "average_invalid_extra_docs": 0.0,
+            "combined_correctness_completeness_score": 90.0,
+        }
+        output.write_text(json.dumps({"aggregate_stats": score}), encoding="utf-8")
+        return JudgeSummary(2, 100.0, 90.0, 100.0, 0.0, 90.0)
+
+    monkeypatch.setattr("ers.eval.commands.run_judge", judge)
+    assert run_judge_evaluation(settings, ["S1"]) == 0
+    return settings.results_dir / "judge" / "S1.json"
+
+
+def test_judge_scores_match_saved_answer_identity(saved_answers, saved_scores):
+    metadata = json.loads(saved_answers.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    score = json.loads(saved_scores.read_text(encoding="utf-8"))
+    assert score["provenance"]["answers_sha256"] == metadata["answers_sha256"]
+    assert score["provenance"]["judge_model"] == "claude-sonnet-5-5"
+    assert score["provenance"]["requirements_cutoff"] == "2026-12-03"
+    assert score["provenance"]["parallelism"] == 4
+
+
+def test_judge_rejects_changed_answers_before_starting(settings, saved_answers, monkeypatch):
+    from ers.eval.commands import run_judge_evaluation
+
+    with saved_answers.open("a", encoding="utf-8") as stream:
+        stream.write("\n")
+
+    def should_not_run(*args):
+        pytest.fail("The scorer attempted to use changed answer inputs")
+
+    monkeypatch.setattr("ers.eval.commands.run_judge", should_not_run)
+    with pytest.raises(ValueError, match="Saved answers do not match"):
+        run_judge_evaluation(settings, ["S1"])
+
+
+def test_report_includes_judged_answers(settings, saved_scores):
+    assert run_report(settings) == 0
+    text = (settings.results_dir / "answers.md").read_text(encoding="utf-8")
+    assert "| S1 | 2 | 100.00% | 90.00% | 100.00% | 0.00 | 90.00% | 0 | 0 | 18 | 6 |" in text
+    manifest = json.loads((settings.results_dir / "run-manifest.json").read_text(encoding="utf-8"))
+    evidence = manifest["answer_evaluation"]
+    assert evidence["retrieval_run"] == 1
+    assert evidence["artifacts"]["S1"]["judge"]["scores_sha256"]
+
+
+def test_report_rejects_scores_from_another_answer_run(settings, saved_scores):
+    score = json.loads(saved_scores.read_text(encoding="utf-8"))
+    score["provenance"]["answers_sha256"] = "stale"
+    saved_scores.write_text(json.dumps(score), encoding="utf-8")
+    with pytest.raises(ValueError, match="Saved scores do not match"):
+        run_report(settings)
+    assert not (settings.results_dir / "answers.md").exists()
+
+
+def test_report_rejects_changed_score_statistics(settings, saved_scores):
+    score = json.loads(saved_scores.read_text(encoding="utf-8"))
+    score["aggregate_stats"]["average_correctness_pct"] = 50.0
+    saved_scores.write_text(json.dumps(score), encoding="utf-8")
+    with pytest.raises(ValueError, match="Saved scores do not match"):
+        run_report(settings)
+    assert not (settings.results_dir / "answers.md").exists()
+
+
+def test_retrieval_only_report_removes_stale_answer_table(settings, saved_scores):
+    assert run_report(settings) == 0
+    answer_table = settings.results_dir / "answers.md"
+    assert answer_table.exists()
+
+    saved_scores.unlink()
+    assert run_report(settings) == 0
+    assert not answer_table.exists()
+    manifest = json.loads((settings.results_dir / "run-manifest.json").read_text(encoding="utf-8"))
+    assert "answer_evaluation" not in manifest

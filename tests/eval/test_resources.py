@@ -8,6 +8,7 @@ from ers.eval.resources import (
     ResourceSampler,
     ResourceSummary,
     container_states,
+    docker_stats_lines,
     oom_killed_containers,
     parse_docker_stats_line,
 )
@@ -72,6 +73,18 @@ def test_sampler_reports_a_probe_failure():
         pass
     with pytest.raises(OSError, match="Docker unavailable"):
         sampler.summary()
+
+
+def test_docker_stats_requests_only_selected_containers(monkeypatch):
+    requested = []
+
+    def output(*args):
+        requested.extend(args)
+        return stats("api", "2%", "10MiB / 4GiB")
+
+    monkeypatch.setattr("ers.eval.resources._docker_output", output)
+    assert len(docker_stats_lines(["api", "tei"])) == 1
+    assert requested == ["stats", "--no-stream", "--format", "{{json .}}", "api", "tei"]
 
 
 def test_container_state_includes_identity_and_restarts(monkeypatch):

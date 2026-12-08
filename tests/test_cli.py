@@ -109,3 +109,44 @@ def test_help_exits_zero(capsys):
         main(["--help"])
     assert exit_info.value.code == 0
     assert "ers" in capsys.readouterr().out
+
+
+def test_eval_answers_skips_s2_cpu(monkeypatch):
+    from contextlib import nullcontext
+
+    client = object()
+
+    def run(settings, setups, api):
+        assert settings.anthropic_api_key == "test-key"
+        assert api is client
+        assert setups == ["S1", "S2", "S3", "S4", "S5", "S6", "S5-local", "S6-local"]
+        return 0
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("ONYX_URL", raising=False)
+    monkeypatch.delenv("ONYX_PAT", raising=False)
+    monkeypatch.setattr("anthropic.Anthropic", lambda **kwargs: nullcontext(client))
+    monkeypatch.setattr("ers.eval.commands.run_answer_evaluation", run, raising=False)
+    assert main(["eval", "answers"]) == 0
+
+
+def test_eval_judge_reports_scorer_error(monkeypatch, capsys):
+    from ers.eval.judge import JudgeError
+
+    def run(settings, setups):
+        assert setups == ["S2"]
+        raise JudgeError("Scorer returned 131 results for 132 answers")
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("ONYX_URL", raising=False)
+    monkeypatch.delenv("ONYX_PAT", raising=False)
+    monkeypatch.setattr("ers.eval.commands.run_judge_evaluation", run, raising=False)
+    assert main(["eval", "judge", "--setups", "S2"]) == 1
+    assert "131 results for 132 answers" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["answers", "judge"])
+def test_answer_evaluation_requires_anthropic_key(monkeypatch, capsys, command):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert main(["eval", command]) == 1
+    assert "ANTHROPIC_API_KEY" in capsys.readouterr().err

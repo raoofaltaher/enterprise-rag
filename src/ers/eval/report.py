@@ -9,6 +9,8 @@ from pathlib import Path
 from statistics import fmean
 
 from ers._files import write_text_atomically
+from ers.eval.answers import ANSWER_MODEL, AnswerRunSummary
+from ers.eval.judge import JUDGE_MODEL, JudgeSummary
 from ers.eval.resources import ResourceSummary
 from ers.eval.retrieval import Verdict, hypothesis_verdict, ndcg_at_k, percentile, recall_at_k
 from ers.eval.runner import QueryRecord
@@ -241,6 +243,46 @@ def render_retrieval_markdown(
                 f"| {summary.setup} | {name} | {resource.peak_mem_bytes / 1024**2:.1f} | "
                 f"{resource.mean_cpu_percent:.1f}% | {resource.samples} |"
             )
+    return "\n".join(lines) + "\n"
+
+
+def render_answers_markdown(
+    rows: Sequence[tuple[AnswerRunSummary, JudgeSummary]], manifest: Mapping[str, object]
+) -> str:
+    corpus = f"{int(manifest['corpus_size']):,}"
+    lines = [
+        "# Answer evaluation",
+        "",
+        (
+            f"{ANSWER_MODEL} generates answers from the top 10 sections of retrieval run 1. "
+            f"Each setup receives one answer pass and one judge pass with {JUDGE_MODEL}."
+        ),
+        "",
+        (
+            f"These scores use a {corpus}-document corpus. The public leaderboard uses GPT-5.4 "
+            "and the full corpus, which prevents a direct score comparison."
+        ),
+        "",
+        (
+            "Empty failed and refused answers receive zero credit. Answer cost uses "
+            "$0.10 per million input tokens and $0.50 per million output tokens."
+        ),
+        "",
+        (
+            "| Setup | Questions | Correctness | Completeness | Document recall | Invalid extra docs | "
+            "Overall | Refused | Failed | Answer tokens in | Answer tokens out | Answer cost (USD) |"
+        ),
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for answer, judge in rows:
+        cost = (answer.input_tokens * 0.10 + answer.output_tokens * 0.50) / 1_000_000
+        lines.append(
+            f"| {answer.setup} | {judge.questions} | {judge.correctness:.2f}% | "
+            f"{judge.completeness:.2f}% | {judge.document_recall:.2f}% | "
+            f"{judge.invalid_extra_documents:.2f} | {judge.overall:.2f}% | "
+            f"{answer.refused} | {answer.failed} | {answer.input_tokens} | "
+            f"{answer.output_tokens} | ${cost:.4f} |"
+        )
     return "\n".join(lines) + "\n"
 
 

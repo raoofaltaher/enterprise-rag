@@ -1,7 +1,10 @@
 import csv
 import json
 
+from ers.eval.answers import AnswerRunSummary
+from ers.eval.judge import JudgeSummary
 from ers.eval.report import (
+    render_answers_markdown,
     render_retrieval_markdown,
     summarize_setup,
     verdict_from_records,
@@ -179,3 +182,31 @@ def test_manifest_written(tmp_path):
     path = tmp_path / "nested" / "run-manifest.json"
     write_manifest(path, manifest)
     assert json.loads(path.read_text(encoding="utf-8")) == manifest
+
+
+def test_answers_markdown_rows():
+    answers = AnswerRunSummary("S1", 130, 1, 1, 1_000_000, 2_000_000)
+    judge = JudgeSummary(132, 80.0, 81.5, 75.3, 0.25, 72.5)
+    rendered = render_answers_markdown([(answers, judge)], {"corpus_size": 3000})
+    assert (
+        "| Setup | Questions | Correctness | Completeness | Document recall | "
+        "Invalid extra docs | Overall | Refused | Failed | Answer tokens in | "
+        "Answer tokens out | Answer cost (USD) |"
+    ) in rendered
+    assert (
+        "| S1 | 132 | 80.00% | 81.50% | 75.30% | 0.25 | 72.50% | 1 | 1 | 1000000 | 2000000 | $1.1000 |"
+        in rendered
+    )
+
+
+def test_answers_markdown_notes():
+    text = render_answers_markdown([], {"corpus_size": 3000})
+    for note in (
+        "retrieval run 1",
+        "one answer pass and one judge pass",
+        "claude-sonnet-5-5",
+        "3,000-document corpus",
+        "public leaderboard",
+        "prevents a direct score comparison",
+    ):
+        assert note in text

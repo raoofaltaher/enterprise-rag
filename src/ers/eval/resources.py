@@ -52,8 +52,8 @@ def _docker_output(*args: str) -> str:
     ).stdout
 
 
-def docker_stats_lines() -> list[str]:
-    return _docker_output("stats", "--no-stream", "--format", "{{json .}}").splitlines()
+def docker_stats_lines(names: Sequence[str] = ()) -> list[str]:
+    return _docker_output("stats", "--no-stream", "--format", "{{json .}}", *names).splitlines()
 
 
 @dataclass(frozen=True)

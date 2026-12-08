@@ -1,8 +1,10 @@
+import json
 import os
 
 import httpx2
 import mcp
 import pytest
+from anthropic import Anthropic
 
 from ers.bench.dataset import (
     BENCH_DIR,
@@ -19,6 +21,9 @@ from ers.bench.dataset import (
 from ers.bench.loader import LoadReport, load_documents
 from ers.cli import build_pipeline
 from ers.config import load_settings
+from ers.eval.answers import answer_line, run_answers
+from ers.eval.judge import run_judge
+from ers.eval.runner import read_records
 from ers.onyx_admin import HAIKU, LOCAL, OnyxAdmin
 from ers.setups import SETUPS, OnyxLlm, Reranker
 
@@ -151,3 +156,34 @@ async def test_rest_and_mcp_return_the_same_reranked_sections(question):
         assert tool_row["score"] == pytest.approx(rest_row["score"], abs=1e-3), (
             f"Section {position}"
         )
+
+
+def test_one_answer_scored(settings, question, tmp_path):
+    records = read_records(settings.results_dir / "runs" / "S1.jsonl")
+    answers_file = tmp_path / "S1.jsonl"
+    with Anthropic(api_key=settings.anthropic_api_key) as client:
+        summary = run_answers(client, "S1", [question], records, answers_file)
+    assert (summary.answered, summary.refused, summary.failed) == (1, 0, 0)
+    assert summary.input_tokens > 0 and summary.output_tokens > 0
+
+    results_file = tmp_path / "S1.json"
+    score = run_judge(
+        BENCH_DIR, answers_file, BENCH_DIR / "questions.jsonl", results_file, expected_answers=1
+    )
+    assert score.questions == 1
+    payload = json.loads(results_file.read_text(encoding="utf-8"))
+    assert payload["questions"][0]["question_id"] == question.question_id
+    assert payload["questions"][0]["correctness_reasoning"]
+
+
+def test_blank_answer_scored(settings, question, tmp_path):
+    answers_file = tmp_path / "blank.jsonl"
+    answers_file.write_text(answer_line(question.question_id, "", []) + "\n", encoding="utf-8")
+    results_file = tmp_path / "blank.json"
+    score = run_judge(
+        BENCH_DIR, answers_file, BENCH_DIR / "questions.jsonl", results_file, expected_answers=1
+    )
+    assert score.questions == 1
+    assert score.correctness == score.completeness == score.document_recall == score.overall == 0
+    payload = json.loads(results_file.read_text(encoding="utf-8"))
+    assert payload["unanswered_question_ids"] == [question.question_id]
