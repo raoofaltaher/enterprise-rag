@@ -510,7 +510,11 @@ def run_judge_evaluation(settings: Settings, setup_names: Sequence[str]) -> int:
                 **_judge_provenance(meta["answers_sha256"]),
                 "repo_commit": revision,
             }
-            write_manifest(directory / scored_path.name, scores)
+            write_manifest(scored_path, scores)
+            score_digest = hashlib.sha256(scored_path.read_bytes()).hexdigest()
+            destination = directory / scored_path.name
+            scored_path.replace(destination)
+            write_text_atomically(destination.with_suffix(".sha256"), f"{score_digest}\n")
         print(f"{setup.name}: scored {summary.questions} answers", flush=True)
     return 0
 
@@ -562,6 +566,15 @@ def _read_answer_scores(
             answer_path, setup.name, provenance, retrieval_digests[setup.name]
         )
         raw = path.read_bytes()
+        score_digest = hashlib.sha256(raw).hexdigest()
+        try:
+            recorded_digest = path.with_suffix(".sha256").read_text(encoding="ascii").strip()
+        except (OSError, ValueError):
+            raise ValueError(
+                f"No usable score digest for {setup.name}. Run ers eval judge."
+            ) from None
+        if score_digest != recorded_digest:
+            raise ValueError(f"Saved scores do not match the recorded output for {setup.name}")
         scores = json.loads(raw)
         judge = _judge_summary(scores)
         binding = scores.get("provenance")
@@ -575,7 +588,7 @@ def _read_answer_scores(
         rows.append((answer, judge))
         artifacts[setup.name] = {
             "answer": meta,
-            "judge": {**binding, "scores_sha256": hashlib.sha256(raw).hexdigest()},
+            "judge": {**binding, "scores_sha256": score_digest},
         }
     return rows, artifacts
 
@@ -626,5 +639,7 @@ def run_report(settings: Settings) -> int:
     write_setups_csv(settings.results_dir / "setups.csv", list(summaries.values()))
     write_query_scores(settings.results_dir / "runs" / "query-scores.csv", records, expected)
     write_manifest(settings.results_dir / "run-manifest.json", manifest)
+    if not answer_rows:
+        (settings.results_dir / "answers.md").unlink(missing_ok=True)
     print(f"Saved the retrieval report for {len(summaries)} setups in {settings.results_dir}")
     return 0

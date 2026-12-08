@@ -435,3 +435,24 @@ def test_report_rejects_scores_from_another_answer_run(settings, saved_scores):
     with pytest.raises(ValueError, match="Saved scores do not match"):
         run_report(settings)
     assert not (settings.results_dir / "answers.md").exists()
+
+
+def test_report_rejects_changed_score_statistics(settings, saved_scores):
+    score = json.loads(saved_scores.read_text(encoding="utf-8"))
+    score["aggregate_stats"]["average_correctness_pct"] = 50.0
+    saved_scores.write_text(json.dumps(score), encoding="utf-8")
+    with pytest.raises(ValueError, match="Saved scores do not match"):
+        run_report(settings)
+    assert not (settings.results_dir / "answers.md").exists()
+
+
+def test_retrieval_only_report_removes_stale_answer_table(settings, saved_scores):
+    assert run_report(settings) == 0
+    answer_table = settings.results_dir / "answers.md"
+    assert answer_table.exists()
+
+    saved_scores.unlink()
+    assert run_report(settings) == 0
+    assert not answer_table.exists()
+    manifest = json.loads((settings.results_dir / "run-manifest.json").read_text(encoding="utf-8"))
+    assert "answer_evaluation" not in manifest
