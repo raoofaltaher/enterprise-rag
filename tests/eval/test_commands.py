@@ -240,6 +240,21 @@ def test_wrong_active_haiku_model_stops_before_search(settings, capsys):
     assert all(call[0] != "search" for call in calls)
 
 
+def test_model_change_during_measurement_stops_before_publishing(settings, capsys):
+    calls = []
+    admin = FakeAdmin(calls)
+
+    class ChangingPipeline(FakePipeline):
+        def search(self, query, setup, top_k):
+            result = super().search(query, setup, top_k)
+            admin.model = LOCAL
+            return result
+
+    assert run(settings, ["S3"], admin, ChangingPipeline(calls)) == 1
+    assert f"text={LOCAL.model_name}" in capsys.readouterr().out
+    assert not list((settings.results_dir / "runs").glob("S3.*"))
+
+
 def test_no_local_run_when_the_switch_has_no_effect(settings, capsys):
     calls = []
     admin = FakeAdmin(calls, switch_works=False)

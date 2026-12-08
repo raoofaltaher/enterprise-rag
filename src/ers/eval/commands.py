@@ -307,6 +307,8 @@ def run_retrieval(
                         flush=True,
                     )
                     return 1
+                if setup.onyx_llm is not OnyxLlm.NONE:
+                    require_expected_llm(setup, *admin.active_models(), LOCAL_MODEL)
                 resources = sampler.summary()
                 missing = [
                     name
