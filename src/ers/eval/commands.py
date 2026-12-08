@@ -32,8 +32,16 @@ from ers.bench.dataset import (
 )
 from ers.config import Settings
 from ers.eval.answers import ANSWER_MODEL, ANSWER_SYSTEM_PROMPT, AnswerRunSummary, run_answers
-from ers.eval.judge import JUDGE_MODEL, JUDGE_PARALLELISM, JUDGE_REQUIREMENTS_CUTOFF, run_judge
+from ers.eval.judge import (
+    JUDGE_MODEL,
+    JUDGE_PARALLELISM,
+    JUDGE_REQUIREMENTS_CUTOFF,
+    JudgeSummary,
+    _judge_summary,
+    run_judge,
+)
 from ers.eval.report import (
+    render_answers_markdown,
     render_retrieval_markdown,
     summarize_setup,
     verdict_from_records,
@@ -537,6 +545,41 @@ def _combined_manifest(manifests: dict[str, dict], runs_per_setup: dict[str, int
     }
 
 
+def _read_answer_scores(
+    directory: Path, provenance: dict, retrieval_digests: dict[str, str]
+) -> tuple[list[tuple[AnswerRunSummary, JudgeSummary]], dict]:
+    rows = []
+    artifacts = {}
+    for setup in SETUPS:
+        path = directory / "judge" / f"{setup.name}.json"
+        if not setup.answer_run or not path.is_file():
+            continue
+        if setup.name not in retrieval_digests:
+            raise ValueError(f"Saved scores require the retrieval results for {setup.name}")
+
+        answer_path = directory / "answers" / f"{setup.name}.jsonl"
+        answer, _, meta = _read_saved_answer(
+            answer_path, setup.name, provenance, retrieval_digests[setup.name]
+        )
+        raw = path.read_bytes()
+        scores = json.loads(raw)
+        judge = _judge_summary(scores)
+        binding = scores.get("provenance")
+        expected = _judge_provenance(meta["answers_sha256"])
+        if (
+            not isinstance(binding, dict)
+            or any(binding.get(key) != value for key, value in expected.items())
+            or judge.questions != provenance["answer_questions"]
+        ):
+            raise ValueError(f"Saved scores do not match the answer run for {setup.name}")
+        rows.append((answer, judge))
+        artifacts[setup.name] = {
+            "answer": meta,
+            "judge": {**binding, "scores_sha256": hashlib.sha256(raw).hexdigest()},
+        }
+    return rows, artifacts
+
+
 def run_report(settings: Settings) -> int:
     evaluation = load_evaluation_questions(settings)
     expected = {
@@ -568,6 +611,17 @@ def run_report(settings: Settings) -> int:
     manifest["report_repo_commit"] = _git_revision()
     verdict = verdict_from_records(records, summaries, expected)
     table = render_retrieval_markdown(list(summaries.values()), resources, verdict, manifest)
+    answer_rows, answer_artifacts = _read_answer_scores(settings.results_dir, provenance, digests)
+    if answer_rows:
+        manifest["answer_evaluation"] = {
+            "retrieval_run": 1,
+            "answer_model": ANSWER_MODEL,
+            "judge_model": JUDGE_MODEL,
+            "artifacts": answer_artifacts,
+        }
+        answer_table = render_answers_markdown(answer_rows, manifest)
+        write_text_atomically(settings.results_dir / "answers.md", answer_table)
+        print(f"Saved the answer report for {len(answer_rows)} setups in {settings.results_dir}")
     write_text_atomically(settings.results_dir / "retrieval.md", table)
     write_setups_csv(settings.results_dir / "setups.csv", list(summaries.values()))
     write_query_scores(settings.results_dir / "runs" / "query-scores.csv", records, expected)

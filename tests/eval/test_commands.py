@@ -416,3 +416,22 @@ def test_judge_rejects_changed_answers_before_starting(settings, saved_answers, 
     monkeypatch.setattr("ers.eval.commands.run_judge", should_not_run)
     with pytest.raises(ValueError, match="Saved answers do not match"):
         run_judge_evaluation(settings, ["S1"])
+
+
+def test_report_includes_judged_answers(settings, saved_scores):
+    assert run_report(settings) == 0
+    text = (settings.results_dir / "answers.md").read_text(encoding="utf-8")
+    assert "| S1 | 2 | 100.00% | 90.00% | 100.00% | 0.00 | 90.00% | 0 | 0 | 18 | 6 |" in text
+    manifest = json.loads((settings.results_dir / "run-manifest.json").read_text(encoding="utf-8"))
+    evidence = manifest["answer_evaluation"]
+    assert evidence["retrieval_run"] == 1
+    assert evidence["artifacts"]["S1"]["judge"]["scores_sha256"]
+
+
+def test_report_rejects_scores_from_another_answer_run(settings, saved_scores):
+    score = json.loads(saved_scores.read_text(encoding="utf-8"))
+    score["provenance"]["answers_sha256"] = "stale"
+    saved_scores.write_text(json.dumps(score), encoding="utf-8")
+    with pytest.raises(ValueError, match="Saved scores do not match"):
+        run_report(settings)
+    assert not (settings.results_dir / "answers.md").exists()
