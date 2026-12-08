@@ -2,8 +2,13 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import anthropic
+
+from ers._files import write_text_atomically
+from ers.bench.dataset import BenchQuestion
+from ers.eval.runner import TOP_K, QueryRecord
 
 ANSWER_MODEL = "claude-haiku-5-5"
 ANSWER_MAX_TOKENS = 16_000
@@ -54,6 +59,16 @@ class AnswerOutput:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class AnswerRunSummary:
+    setup: str
+    answered: int
+    refused: int
+    failed: int
+    input_tokens: int
+    output_tokens: int
+
+
 def build_user_message(question: str, sections: Sequence[Mapping[str, str]]) -> str:
     passages = [
         f"[{number}] {section['title']}\n{section['content']}"
@@ -89,3 +104,45 @@ def generate_answer(
 
     text = "".join(block.text for block in response.content if block.type == "text").strip()
     return AnswerOutput(text, input_tokens, output_tokens, reason, None if text else "Empty answer")
+
+
+def run_answers(
+    client: anthropic.Anthropic,
+    setup: str,
+    questions: Sequence[BenchQuestion],
+    run1_records: Sequence[QueryRecord],
+    out_path: Path,
+) -> AnswerRunSummary:
+    run_one = [record for record in run1_records if record.run == 1]
+    records = {record.question_id: record for record in run_one}
+    if len(records) != len(run_one) or any(record.setup != setup for record in run_one):
+        raise ValueError(f"Expected unique run 1 records for {setup}")
+
+    answered = refused = failed = input_tokens = output_tokens = 0
+    lines = []
+    for question in questions:
+        record = records.get(question.question_id)
+        if record is None or record.failed:
+            failed += 1
+            lines.append(answer_line(question.question_id, "", []))
+            continue
+
+        sections = record.top_sections[:TOP_K]
+        output = generate_answer(client, question.question, sections)
+        input_tokens += output.input_tokens
+        output_tokens += output.output_tokens
+        if output.stop_reason == "refusal":
+            refused += 1
+        elif output.error is not None:
+            failed += 1
+        else:
+            answered += 1
+        lines.append(
+            answer_line(
+                question.question_id, output.text, cited_document_ids(output.text, sections)
+            )
+        )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomically(out_path, "".join(f"{line}\n" for line in lines))
+    return AnswerRunSummary(setup, answered, refused, failed, input_tokens, output_tokens)
