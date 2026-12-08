@@ -10,7 +10,7 @@ from statistics import fmean
 from tempfile import TemporaryDirectory
 
 from ers._files import write_text_atomically
-from ers.bench.dataset import read_questions
+from ers.bench.dataset import BenchQuestion, read_questions
 from ers.config import MissingSettingError
 
 JUDGE_MODEL = "claude-sonnet-5-5"
@@ -121,8 +121,9 @@ def _metrics(rows: Sequence[dict]) -> dict[str, float | int]:
     }
 
 
-def _include_unanswered(report: dict, unanswered: set[str], questions_file: Path) -> None:
-    questions = {question.question_id: question for question in read_questions(questions_file)}
+def _include_unanswered(
+    report: dict, unanswered: set[str], questions: Mapping[str, BenchQuestion]
+) -> None:
     if not unanswered <= questions.keys():
         raise JudgeError("An unanswered question is missing from the benchmark data")
     for question_id in sorted(unanswered):
@@ -188,6 +189,7 @@ def run_judge(
         report = json.loads(staged.read_text(encoding="utf-8"))
         summary = _judge_summary(report)
         scored_ids = {row["question_id"] for row in report.get("questions", [])}
+        questions = {question.question_id: question for question in read_questions(questions_file)}
         if summary.questions != expected_answers:
             if (
                 summary.questions != expected_answers - len(unanswered)
@@ -199,10 +201,21 @@ def run_judge(
                 )
             if len(report["questions"]) != summary.questions:
                 raise JudgeError("Scorer returned duplicate question IDs")
-            _include_unanswered(report, unanswered, questions_file)
+            _include_unanswered(report, unanswered, questions)
             write_text_atomically(staged, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
             summary = _judge_summary(report)
-        if scored_ids != question_ids - unanswered or len(report["questions"]) != expected_answers:
+        rows = report.get("questions", [])
+        if len(rows) != expected_answers or {row["question_id"] for row in rows} != question_ids:
             raise JudgeError("Scorer results do not match the answer question IDs")
+        missing = sum(
+            row["question_id"] not in unanswered
+            and bool(questions[row["question_id"]].gold_answer)
+            and not (row.get("correctness_reasoning") or "").strip()
+            for row in rows
+        )
+        if missing:
+            raise JudgeError(
+                f"The scorer omitted correctness evidence for {missing} of {expected_answers} answers"
+            )
         staged.replace(results_file)
     return summary

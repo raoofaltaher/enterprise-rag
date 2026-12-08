@@ -135,7 +135,9 @@ def test_run_judge_uses_bench_dir(files, tmp_path):
         assert kwargs["encoding"] == "utf-8"
         assert Path(args[args.index("--results-file") + 1]) != final_report
         payload = stats(3)
-        payload["questions"] = [{"question_id": qid} for qid in ("q1", "q2", "q3")]
+        payload["questions"] = [
+            {"question_id": qid, "correctness_reasoning": "Scored"} for qid in ("q1", "q2", "q3")
+        ]
         write_result(args, payload)
         return subprocess.CompletedProcess(args, 0, "", "")
 
@@ -195,6 +197,7 @@ def test_explicit_empty_answers_remain_in_the_judged_denominator(files, tmp_path
                 "question_id": "q1",
                 "question_type": "basic",
                 "answer_correct": True,
+                "correctness_reasoning": "Scored",
                 "completeness_pct": 60.0,
                 "document_recall_pct": 100.0,
                 "invalid_extra_docs": 2,
@@ -210,3 +213,30 @@ def test_explicit_empty_answers_remain_in_the_judged_denominator(files, tmp_path
     assert payload["questions"][1]["document_recall_pct"] == 0.0
     assert payload["questions"][2]["document_recall_pct"] is None
     assert answers.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("has_gold", [True, False])
+def test_correctness_evidence_required_when_gold_answer_exists(files, tmp_path, has_gold):
+    if not has_gold:
+        questions = [json.loads(line) for line in files[1].read_text(encoding="utf-8").splitlines()]
+        questions[1]["gold_answer"] = ""
+        files[1].write_text(
+            "".join(json.dumps(question) + "\n" for question in questions), encoding="utf-8"
+        )
+
+    def runner(args, **kwargs):
+        payload = stats(3)
+        payload["questions"] = [
+            {"question_id": "q1", "correctness_reasoning": "Scored"},
+            {"question_id": "q2", "correctness_reasoning": ""},
+            {"question_id": "q3", "correctness_reasoning": "Scored"},
+        ]
+        write_result(args, payload)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    if has_gold:
+        with pytest.raises(RuntimeError, match="omitted correctness evidence for 1 of 3 answers"):
+            run_judge(tmp_path, *files, expected_answers=3, runner=runner)
+        assert not files[-1].exists()
+    else:
+        assert run_judge(tmp_path, *files, expected_answers=3, runner=runner).questions == 3
