@@ -304,10 +304,16 @@ def _report(_: argparse.Namespace) -> int:
 def _leak_check(args: argparse.Namespace) -> int:
     from ers.leakcheck import find_leaks, read_terms
 
-    terms = read_terms(args.words)
+    try:
+        terms = read_terms(args.words)
+    except (OSError, UnicodeError):
+        raise ValueError("Could not read the disclosure word list") from None
     if not terms:
         raise ValueError("The word list has no terms")
-    hits = find_leaks(args.repo, terms)
+    try:
+        hits = find_leaks(args.repo, terms)
+    except OSError:
+        raise ValueError("Could not read the repository for the leak check") from None
     for hit in hits:
         location = hit.where if hit.line is None else f"{hit.where}:{hit.line}"
         print(location)
