@@ -26,7 +26,8 @@ from ers.bench.dataset import (
 )
 from ers.bench.loader import load_documents, prune_documents, wait_until_searchable
 from ers.config import MissingSettingError, Settings, load_settings
-from ers.onyx_admin import HAIKU, LOCAL, OnyxAdmin, OnyxAdminError
+from ers.eval.runner import WrongModelError, require_expected_llm
+from ers.onyx_admin import LOCAL_MODEL, OnyxAdmin, OnyxAdminError
 from ers.onyx_client import OnyxClient, OnyxError
 from ers.pipeline import Pipeline
 from ers.setups import SERVICE_SETUP, SETUPS, OnyxLlm, Reranker, get_setup
@@ -48,6 +49,16 @@ def _port(value: str) -> int:
     if number > 65535:
         raise argparse.ArgumentTypeError("must be at most 65535")
     return number
+
+
+def _setup_names(value: str) -> list[str]:
+    names = [name.strip() for name in value.split(",")]
+    choices = {setup.name for setup in SETUPS}
+    if len(set(names)) != len(names) or not set(names) <= choices:
+        raise argparse.ArgumentTypeError(
+            "choose distinct setups from " + ", ".join(sorted(choices))
+        )
+    return names
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -89,6 +100,16 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--host", default="127.0.0.1")
     mcp.add_argument("--port", type=_port, default=8101)
     mcp.set_defaults(handler=_mcp)
+
+    evaluation = commands.add_parser("eval", help="Run benchmark evaluations")
+    eval_commands = evaluation.add_subparsers(dest="evaluation", required=True)
+    retrieval = eval_commands.add_parser("retrieval", help="Measure retrieval quality and latency")
+    retrieval.add_argument("--setups", type=_setup_names, default=[setup.name for setup in SETUPS])
+    retrieval.add_argument("--runs", type=_positive_int)
+    retrieval.set_defaults(handler=_eval_retrieval)
+
+    report = commands.add_parser("report", help="Write the saved retrieval results")
+    report.set_defaults(handler=_report)
     return parser
 
 
@@ -185,15 +206,8 @@ def _search(args: argparse.Namespace) -> int:
     settings = load_settings()
     setup = get_setup(args.setup)
     if setup.onyx_llm is not OnyxLlm.NONE:
-        target = LOCAL if setup.onyx_llm is OnyxLlm.LOCAL else HAIKU
-        text_model, selection_model = OnyxAdmin(
-            settings.onyx_url, settings.onyx_pat
-        ).active_models()
-        if (text_model, selection_model) != (target.model_name, target.model_name):
-            raise OnyxAdminError(
-                f"{setup.name} requires {target.model_name}. "
-                f"Onyx currently uses {text_model} for text and {selection_model} for selection."
-            )
+        active_models = OnyxAdmin(settings.onyx_url, settings.onyx_pat).active_models()
+        require_expected_llm(setup, *active_models, LOCAL_MODEL)
     with build_pipeline(settings) as pipeline:
         result = pipeline.search(request.query, setup, request.top_k)
     print(
@@ -230,6 +244,21 @@ def _mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def _eval_retrieval(args: argparse.Namespace) -> int:
+    from ers.eval.commands import run_retrieval
+
+    settings = load_settings()
+    admin = OnyxAdmin(settings.onyx_url, settings.onyx_pat)
+    with build_pipeline(settings) as pipeline:
+        return run_retrieval(settings, args.setups, args.runs, admin, pipeline)
+
+
+def _report(_: argparse.Namespace) -> int:
+    from ers.eval.commands import run_report
+
+    return run_report(load_settings(require_onyx=False))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -245,7 +274,8 @@ def main(argv: list[str] | None = None) -> int:
         OnyxError,
         OSError,
         ValueError,
-        subprocess.CalledProcessError,
+        subprocess.SubprocessError,
+        WrongModelError,
     ) as error:
         print(str(error), file=sys.stderr)
         return 1

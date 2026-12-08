@@ -75,6 +75,35 @@ def test_search_reports_selection_failure(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["selection_failed"] is True
 
 
+def test_eval_retrieval_args():
+    args = parse_args(["eval", "retrieval", "--setups", "S1,S2", "--runs", "3"])
+    assert args.setups == ["S1", "S2"]
+    assert args.runs == 3
+    defaults = parse_args(["eval", "retrieval"])
+    assert defaults.runs is None
+    assert "S2-cpu" in defaults.setups
+    assert parse_args(["report"]).handler is not None
+
+
+@pytest.mark.parametrize("setups", ["S100", "S2,S2", "S1,", ""])
+def test_eval_rejects_invalid_setups(setups):
+    with pytest.raises(SystemExit) as error:
+        parse_args(["eval", "retrieval", "--setups", setups])
+    assert error.value.code == 2
+
+
+def test_report_can_use_saved_results_without_onyx_credentials(monkeypatch):
+    monkeypatch.delenv("ONYX_URL", raising=False)
+    monkeypatch.delenv("ONYX_PAT", raising=False)
+
+    def run_report(settings):
+        assert settings.onyx_pat == ""
+        return 0
+
+    monkeypatch.setattr("ers.eval.commands.run_report", run_report)
+    assert main(["report"]) == 0
+
+
 def test_help_exits_zero(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["--help"])

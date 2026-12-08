@@ -5,6 +5,9 @@ models/
 .env.*
 !.env.example
 results/runs/
+results/retrieval.md
+results/setups.csv
+results/run-manifest.json
 .venv/
 __pycache__/
 *.new.yaml
