@@ -123,6 +123,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     report = commands.add_parser("report", help="Write the saved benchmark results")
     report.set_defaults(handler=_report)
+
+    leak_check = commands.add_parser("leak-check", help="Check release files and Git history")
+    leak_check.add_argument("--words", type=Path, required=True)
+    leak_check.add_argument("--repo", type=Path, default=Path.cwd())
+    leak_check.set_defaults(handler=_leak_check)
+
+    check_readme = commands.add_parser(
+        "check-readme", help="Compare README rows with benchmark results"
+    )
+    check_readme.add_argument("--readme", type=Path, default=Path("README.md"))
+    check_readme.add_argument("--results", type=Path, nargs="+")
+    check_readme.set_defaults(handler=_check_readme)
     return parser
 
 
@@ -287,6 +299,44 @@ def _report(_: argparse.Namespace) -> int:
     from ers.eval.commands import run_report
 
     return run_report(load_settings(require_onyx=False))
+
+
+def _leak_check(args: argparse.Namespace) -> int:
+    from ers.leakcheck import find_leaks, read_terms
+
+    try:
+        terms = read_terms(args.words)
+    except (OSError, UnicodeError):
+        raise ValueError("Could not read the disclosure word list") from None
+    if not terms:
+        raise ValueError("The word list has no terms")
+    try:
+        hits = find_leaks(args.repo, terms)
+    except OSError:
+        raise ValueError("Could not read the repository for the leak check") from None
+    for hit in hits:
+        location = hit.where if hit.line is None else f"{hit.where}:{hit.line}"
+        print(location)
+    if not hits:
+        print("no leaks found")
+    return int(bool(hits))
+
+
+def _check_readme(args: argparse.Namespace) -> int:
+    from ers.readmecheck import readme_mismatches, results_rows
+
+    paths = args.results if args.results else sorted(Path("results").glob("*.md"))
+    if not paths:
+        raise ValueError("No benchmark result files were provided")
+    readme = args.readme.read_text(encoding="utf-8-sig")
+    if not results_rows(readme):
+        raise ValueError("The README has no results rows")
+    mismatches = readme_mismatches(readme, [path.read_text(encoding="utf-8-sig") for path in paths])
+    for row in mismatches:
+        print(row)
+    if not mismatches:
+        print("README matches results")
+    return int(bool(mismatches))
 
 
 def main(argv: list[str] | None = None) -> int:
