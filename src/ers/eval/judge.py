@@ -2,11 +2,15 @@ import json
 import math
 import os
 import subprocess
-from collections.abc import Callable, Mapping
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import fmean
 from tempfile import TemporaryDirectory
 
+from ers._files import write_text_atomically
+from ers.bench.dataset import read_questions
 from ers.config import MissingSettingError
 
 JUDGE_MODEL = "claude-sonnet-5-5"
@@ -95,6 +99,59 @@ def read_judge_results(path: Path) -> JudgeSummary:
     return _judge_summary(json.loads(path.read_text(encoding="utf-8")))
 
 
+def _metrics(rows: Sequence[dict]) -> dict[str, float | int]:
+    document_scores = [row for row in rows if row["document_recall_pct"] is not None]
+    return {
+        "count": len(rows),
+        "average_correctness_pct": round(fmean(row["answer_correct"] for row in rows) * 100, 2),
+        "average_completeness_pct": round(fmean(row["completeness_pct"] for row in rows), 2),
+        "average_recall_pct": (
+            round(fmean(row["document_recall_pct"] for row in document_scores), 2)
+            if document_scores
+            else 0.0
+        ),
+        "average_invalid_extra_docs": (
+            round(fmean(row["invalid_extra_docs"] for row in document_scores), 2)
+            if document_scores
+            else 0.0
+        ),
+        "combined_correctness_completeness_score": round(
+            fmean(row["completeness_pct"] if row["answer_correct"] else 0 for row in rows), 2
+        ),
+    }
+
+
+def _include_unanswered(report: dict, unanswered: set[str], questions_file: Path) -> None:
+    questions = {question.question_id: question for question in read_questions(questions_file)}
+    if not unanswered <= questions.keys():
+        raise JudgeError("An unanswered question is missing from the benchmark data")
+    for question_id in sorted(unanswered):
+        question = questions[question_id]
+        has_documents = bool(question.expected_doc_ids)
+        report["questions"].append(
+            {
+                "question_id": question_id,
+                "question_type": question.question_type,
+                "corrected": False,
+                "answer_correct": False,
+                "correctness_reasoning": "",
+                "completeness_pct": 0.0,
+                "document_recall_pct": 0.0 if has_documents else None,
+                "invalid_extra_docs": 0 if has_documents else None,
+            }
+        )
+    rows = report["questions"]
+    rows.sort(key=lambda row: row["question_id"])
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row["question_type"]].append(row)
+    totals = _metrics(rows)
+    count = totals.pop("count")
+    report["aggregate_stats"].update(totals, completed_questions=count, total_questions=count)
+    report["question_type_stats"] = {kind: _metrics(group) for kind, group in groups.items()}
+    report["unanswered_question_ids"] = sorted(unanswered)
+
+
 def run_judge(
     bench_dir: Path,
     answers_file: Path,
@@ -109,6 +166,10 @@ def run_judge(
     question_ids = {row["question_id"] for row in answers}
     if len(answers) != expected_answers or len(question_ids) != expected_answers:
         raise JudgeError(f"The answer file must contain {expected_answers} distinct question IDs")
+    unanswered = {
+        row["question_id"] for row in answers if not row["answer"] and not row["document_ids"]
+    }
+
     results_file.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=results_file.parent) as directory:
         staged = Path(directory) / results_file.name
@@ -128,10 +189,20 @@ def run_judge(
         summary = _judge_summary(report)
         scored_ids = {row["question_id"] for row in report.get("questions", [])}
         if summary.questions != expected_answers:
-            raise JudgeError(
-                f"Scorer returned {summary.questions} results for {expected_answers} answers"
-            )
-        if scored_ids != question_ids or len(report["questions"]) != expected_answers:
+            if (
+                summary.questions != expected_answers - len(unanswered)
+                or scored_ids != question_ids - unanswered
+                or report["aggregate_stats"].get("skipped_rows") != len(unanswered)
+            ):
+                raise JudgeError(
+                    f"Scorer returned {summary.questions} results for {expected_answers} answers"
+                )
+            if len(report["questions"]) != summary.questions:
+                raise JudgeError("Scorer returned duplicate question IDs")
+            _include_unanswered(report, unanswered, questions_file)
+            write_text_atomically(staged, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+            summary = _judge_summary(report)
+        if scored_ids != question_ids - unanswered or len(report["questions"]) != expected_answers:
             raise JudgeError("Scorer results do not match the answer question IDs")
         staged.replace(results_file)
     return summary

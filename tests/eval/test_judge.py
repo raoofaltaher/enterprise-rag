@@ -177,3 +177,36 @@ def test_run_judge_nonzero_exit_keeps_preceding_result(files, tmp_path):
         run_judge(tmp_path, *files, expected_answers=3, runner=runner)
     assert "example-test-key" not in str(error.value)
     assert final_report.read_text(encoding="utf-8") == "old report"
+
+
+def test_explicit_empty_answers_remain_in_the_judged_denominator(files, tmp_path):
+    answers, _, report = files
+    original = "".join(
+        json.dumps({"question_id": qid, "answer": answer, "document_ids": []}) + "\n"
+        for qid, answer in (("q1", "text"), ("q2", ""), ("q3", ""))
+    )
+    answers.write_text(original, encoding="utf-8")
+
+    def runner(args, **kwargs):
+        payload = stats(1)
+        payload["aggregate_stats"]["skipped_rows"] = 2
+        payload["questions"] = [
+            {
+                "question_id": "q1",
+                "question_type": "basic",
+                "answer_correct": True,
+                "completeness_pct": 60.0,
+                "document_recall_pct": 100.0,
+                "invalid_extra_docs": 2,
+            }
+        ]
+        write_result(args, payload)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    summary = run_judge(tmp_path, *files, expected_answers=3, runner=runner)
+    assert summary == JudgeSummary(3, 33.33, 20.0, 50.0, 1.0, 20.0)
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["unanswered_question_ids"] == ["q2", "q3"]
+    assert payload["questions"][1]["document_recall_pct"] == 0.0
+    assert payload["questions"][2]["document_recall_pct"] is None
+    assert answers.read_text(encoding="utf-8") == original
