@@ -174,8 +174,10 @@ def run_judge(
     results_file.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=results_file.parent) as directory:
         staged = Path(directory) / results_file.name
+        command = judge_command(bench_dir, answers_file, questions_file, staged)
+        command[command.index("-m")] = str(Path(__file__).with_name("_judge_worker.py").resolve())
         result = runner(
-            judge_command(bench_dir, answers_file, questions_file, staged),
+            command,
             cwd=bench_dir,
             env=env,
             capture_output=True,
@@ -188,7 +190,13 @@ def run_judge(
 
         report = json.loads(staged.read_text(encoding="utf-8"))
         summary = _judge_summary(report)
-        scored_ids = {row["question_id"] for row in report.get("questions", [])}
+        rows = report.get("questions", [])
+        if len(rows) != summary.questions:
+            raise JudgeError(
+                f"Scorer wrote {len(rows)} question rows for {expected_answers} expected answers. "
+                f"It reported {summary.questions} completed scores."
+            )
+        scored_ids = {row["question_id"] for row in rows}
         questions = {question.question_id: question for question in read_questions(questions_file)}
         if summary.questions != expected_answers:
             if (
@@ -199,8 +207,6 @@ def run_judge(
                 raise JudgeError(
                     f"Scorer returned {summary.questions} results for {expected_answers} answers"
                 )
-            if len(report["questions"]) != summary.questions:
-                raise JudgeError("Scorer returned duplicate question IDs")
             _include_unanswered(report, unanswered, questions)
             write_text_atomically(staged, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
             summary = _judge_summary(report)

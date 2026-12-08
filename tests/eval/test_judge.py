@@ -133,6 +133,9 @@ def test_run_judge_uses_bench_dir(files, tmp_path):
         assert kwargs["cwd"] == bench
         assert kwargs["env"]["LLM_API_KEY"] == "example-test-key"
         assert kwargs["encoding"] == "utf-8"
+        worker_index = args.index("python") + 1
+        assert Path(args[worker_index]).name == "_judge_worker.py"
+        assert args[worker_index + 1] == "src.scripts.answer_evaluation.metrics_based_eval"
         assert Path(args[args.index("--results-file") + 1]) != final_report
         payload = stats(3)
         payload["questions"] = [
@@ -240,3 +243,15 @@ def test_correctness_evidence_required_when_gold_answer_exists(files, tmp_path, 
         assert not files[-1].exists()
     else:
         assert run_judge(tmp_path, *files, expected_answers=3, runner=runner).questions == 3
+
+
+def test_run_judge_reports_unwritten_rows(files, tmp_path):
+    def runner(args, **kwargs):
+        payload = stats(3)
+        payload["questions"] = [{"question_id": "q1"}, {"question_id": "q2"}]
+        write_result(args, payload)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    with pytest.raises(RuntimeError, match="2 question rows.*3 expected answers"):
+        run_judge(tmp_path, *files, expected_answers=3, runner=runner)
+    assert not files[-1].exists()
