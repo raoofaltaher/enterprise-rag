@@ -43,6 +43,13 @@ claude mcp add --transport http --scope local enterprise-rag http://127.0.0.1:81
 Check `/mcp` and ask `search_reranked` the failover question above. In Codex Desktop, restart MCP servers from Settings after adding the connection. [Codex setup](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) · [Claude Code setup](https://code.claude.com/docs/en/mcp)
 
 <details>
+<summary>See the Claude Code demo</summary>
+
+![Claude Code called search_reranked and ranked the regional failover policy first](assets/mcp-demo.png)
+
+</details>
+
+<details>
 <summary>Claude Desktop configuration</summary>
 
 Install Node.js and merge this entry into the existing `mcpServers` object in `%APPDATA%\Claude\claude_desktop_config.json`. Restart Claude Desktop after saving. [Claude Desktop local MCP setup](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop)
@@ -68,4 +75,4 @@ Keep the unauthenticated REST and MCP endpoints bound to loopback.
 
 The scores describe this synthetic corpus slice and judging setup. An enterprise pilot would also measure duplicate and outdated content and check document access with representative users.
 
-This showcase uses the [MIT License](LICENSE). It uses [Onyx Community Edition](https://github.com/onyx-dot-app/onyx) and [EnterpriseRAG-Bench](https://github.com/onyx-dot-app/EnterpriseRAG-Bench), both MIT. [Hugging Face TEI](https://github.com/huggingface/text-embeddings-inference), [BAAI BGE reranker](https://huggingface.co/BAAI/bge-reranker-v2-m3), and [Qwen3 GGUF](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) use Apache 2.0.
+This showcase uses the [MIT License](LICENSE). It builds on [Onyx Community Edition](https://github.com/onyx-dot-app/onyx) and [EnterpriseRAG-Bench](https://github.com/onyx-dot-app/EnterpriseRAG-Bench), both MIT. [Hugging Face TEI](https://github.com/huggingface/text-embeddings-inference), [BAAI BGE reranker](https://huggingface.co/BAAI/bge-reranker-v2-m3), and [Qwen3 GGUF](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) use Apache 2.0.
