@@ -352,3 +352,67 @@ def test_answer_evaluation_uses_verified_saved_retrieval(settings, monkeypatch):
     )
     assert meta["summary"]["answered"] == 2
     assert meta["summary"]["input_tokens"] == 20
+
+
+@pytest.fixture
+def saved_answers(settings, monkeypatch):
+    from ers.eval.answers import AnswerOutput
+    from ers.eval.commands import run_answer_evaluation
+
+    calls = []
+    assert run(settings, ["S1"], FakeAdmin(calls), FakePipeline(calls), runs=1) == 0
+    monkeypatch.setattr(
+        "ers.eval.answers.generate_answer",
+        lambda *args: AnswerOutput("Answer [1]", 9, 3, "end_turn"),
+    )
+    assert run_answer_evaluation(settings, ["S1"], object()) == 0
+    return settings.results_dir / "answers" / "S1.jsonl"
+
+
+@pytest.fixture
+def saved_scores(settings, saved_answers, monkeypatch):
+    from ers.eval.commands import run_judge_evaluation
+    from ers.eval.judge import JudgeSummary
+
+    def judge(bench_dir, staged_answers, questions, output, expected_answers):
+        assert (bench_dir.name, questions.name) == ("EnterpriseRAG-Bench", "questions.jsonl")
+        assert staged_answers != saved_answers
+        assert staged_answers.read_bytes() == saved_answers.read_bytes()
+        assert expected_answers == 2
+        score = {
+            "completed_questions": 2,
+            "average_correctness_pct": 100.0,
+            "average_completeness_pct": 90.0,
+            "average_recall_pct": 100.0,
+            "average_invalid_extra_docs": 0.0,
+            "combined_correctness_completeness_score": 90.0,
+        }
+        output.write_text(json.dumps({"aggregate_stats": score}), encoding="utf-8")
+        return JudgeSummary(2, 100.0, 90.0, 100.0, 0.0, 90.0)
+
+    monkeypatch.setattr("ers.eval.commands.run_judge", judge)
+    assert run_judge_evaluation(settings, ["S1"]) == 0
+    return settings.results_dir / "judge" / "S1.json"
+
+
+def test_judge_scores_match_saved_answer_identity(saved_answers, saved_scores):
+    metadata = json.loads(saved_answers.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    score = json.loads(saved_scores.read_text(encoding="utf-8"))
+    assert score["provenance"]["answers_sha256"] == metadata["answers_sha256"]
+    assert score["provenance"]["judge_model"] == "claude-sonnet-5-5"
+    assert score["provenance"]["requirements_cutoff"] == "2026-12-03"
+    assert score["provenance"]["parallelism"] == 4
+
+
+def test_judge_rejects_changed_answers_before_starting(settings, saved_answers, monkeypatch):
+    from ers.eval.commands import run_judge_evaluation
+
+    with saved_answers.open("a", encoding="utf-8") as stream:
+        stream.write("\n")
+
+    def should_not_run(*args):
+        pytest.fail("The scorer attempted to use changed answer inputs")
+
+    monkeypatch.setattr("ers.eval.commands.run_judge", should_not_run)
+    with pytest.raises(ValueError, match="Saved answers do not match"):
+        run_judge_evaluation(settings, ["S1"])

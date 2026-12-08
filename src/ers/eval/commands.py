@@ -31,7 +31,8 @@ from ers.bench.dataset import (
     verify_bench_code,
 )
 from ers.config import Settings
-from ers.eval.answers import ANSWER_MODEL, ANSWER_SYSTEM_PROMPT, run_answers
+from ers.eval.answers import ANSWER_MODEL, ANSWER_SYSTEM_PROMPT, AnswerRunSummary, run_answers
+from ers.eval.judge import JUDGE_MODEL, JUDGE_PARALLELISM, JUDGE_REQUIREMENTS_CUTOFF, run_judge
 from ers.eval.report import (
     render_retrieval_markdown,
     summarize_setup,
@@ -435,6 +436,74 @@ def run_answer_evaluation(settings: Settings, setup_names: Sequence[str], client
             f"{summary.failed} failed",
             flush=True,
         )
+    return 0
+
+
+def _read_saved_answer(
+    path: Path, setup: str, provenance: dict, retrieval_digest: str
+) -> tuple[AnswerRunSummary, bytes, dict]:
+    contents = path.read_bytes()
+    try:
+        meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+        summary = AnswerRunSummary(**meta["summary"])
+        expected = {
+            "answers_sha256": hashlib.sha256(contents).hexdigest(),
+            "retrieval_sha256": retrieval_digest,
+            "questions_sha256": provenance["questions_sha256"],
+            "answer_model": ANSWER_MODEL,
+            "prompt_sha256": hashlib.sha256(ANSWER_SYSTEM_PROMPT.encode("utf-8")).hexdigest(),
+        }
+        if (
+            summary.setup != setup
+            or any(meta.get(key) != value for key, value in expected.items())
+            or summary.answered + summary.failed + summary.refused != provenance["answer_questions"]
+        ):
+            raise ValueError
+    except (OSError, KeyError, TypeError, ValueError):
+        raise ValueError(f"Saved answers do not match the benchmark inputs for {setup}") from None
+    return summary, contents, meta
+
+
+def _judge_provenance(answer_digest: str) -> dict:
+    return {
+        "answers_sha256": answer_digest,
+        "judge_model": JUDGE_MODEL,
+        "requirements_cutoff": JUDGE_REQUIREMENTS_CUTOFF,
+        "parallelism": JUDGE_PARALLELISM,
+    }
+
+
+def run_judge_evaluation(settings: Settings, setup_names: Sequence[str]) -> int:
+    setups = _answer_setups(setup_names)
+    evaluation = load_evaluation_questions(settings)
+    provenance = _benchmark_provenance(evaluation)
+    revision = _git_revision()
+    directory = settings.results_dir / "judge"
+    directory.mkdir(parents=True, exist_ok=True)
+    for setup in setups:
+        records = settings.results_dir / "runs" / f"{setup.name}.jsonl"
+        retrieval_digest = hashlib.sha256(records.read_bytes()).hexdigest()
+        answers = settings.results_dir / "answers" / f"{setup.name}.jsonl"
+        _, contents, meta = _read_saved_answer(answers, setup.name, provenance, retrieval_digest)
+        print(f"{setup.name}: scoring {len(evaluation.for_answers)} answers", flush=True)
+        with TemporaryDirectory(dir=directory) as staging:
+            snapshot = Path(staging) / answers.name
+            snapshot.write_bytes(contents)
+            scored_path = snapshot.with_suffix(".json")
+            summary = run_judge(
+                BENCH_DIR,
+                snapshot,
+                BENCH_DIR / "questions.jsonl",
+                scored_path,
+                expected_answers=len(evaluation.for_answers),
+            )
+            scores = json.loads(scored_path.read_text(encoding="utf-8"))
+            scores["provenance"] = {
+                **_judge_provenance(meta["answers_sha256"]),
+                "repo_commit": revision,
+            }
+            write_manifest(directory / scored_path.name, scores)
+        print(f"{setup.name}: scored {summary.questions} answers", flush=True)
     return 0
 
 
