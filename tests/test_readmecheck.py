@@ -50,3 +50,16 @@ def test_cli_reports_matching_results(tmp_path, capsys):
 
     assert code == 0
     assert "README matches results" in capsys.readouterr().out
+
+
+def test_cli_reports_an_edited_row_without_optional_outer_pipes(tmp_path, capsys):
+    edited = "Hybrid + GPU reranker | 0.859"
+    readme = tmp_path / "README.md"
+    readme.write_text(f"{README}{edited}\n", encoding="utf-8")
+    results = tmp_path / "benchmark.md"
+    results.write_text(f"{EXPECTED}\n| Hybrid + GPU reranker | 0.852 |\n", encoding="utf-8")
+
+    code = main(["check-readme", "--readme", str(readme), "--results", str(results)])
+
+    assert code == 1
+    assert capsys.readouterr().out.strip() == edited

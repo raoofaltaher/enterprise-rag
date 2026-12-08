@@ -2,11 +2,11 @@ import re
 from collections.abc import Sequence
 from itertools import groupby
 
-_SEPARATOR = re.compile(r"\|(?:\s*:?-+:?\s*\|)+")
+_SEPARATOR = re.compile(r":?-+:?(?:\s*\|\s*:?-+:?)*")
 
 
 def _is_table_line(line: str) -> bool:
-    return line.startswith("|") and line.endswith("|")
+    return "|" in line
 
 
 def results_rows(readme_text: str) -> list[str]:
@@ -21,7 +21,7 @@ def results_rows(readme_text: str) -> list[str]:
     for is_table, block in groupby(lines[start:end], key=_is_table_line):
         if is_table:
             table = list(block)
-            if len(table) >= 3 and _SEPARATOR.fullmatch(table[1]):
+            if len(table) >= 3 and _SEPARATOR.fullmatch(table[1].strip("|").strip()):
                 rows.extend(table[2:])
     return rows
 
