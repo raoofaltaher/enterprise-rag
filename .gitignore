@@ -5,6 +5,9 @@ models/
 .env.*
 !.env.example
 results/runs/
+results/answers/
+results/judge/
+results/answers.md
 results/retrieval.md
 results/setups.csv
 results/run-manifest.json

@@ -7,6 +7,9 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from anthropic import Anthropic
 
 from ers._files import write_text_atomically
 from ers.bench.dataset import (
@@ -28,6 +31,7 @@ from ers.bench.dataset import (
     verify_bench_code,
 )
 from ers.config import Settings
+from ers.eval.answers import ANSWER_MODEL, ANSWER_SYSTEM_PROMPT, run_answers
 from ers.eval.report import (
     render_retrieval_markdown,
     summarize_setup,
@@ -386,6 +390,52 @@ def _read_setup(
     ):
         raise ValueError(f"Saved results are incomplete or invalid for {setup.name}")
     return records, resources, manifest, digest
+
+
+def _answer_setups(names: Sequence[str]) -> list[Setup]:
+    setups = [get_setup(name) for name in names]
+    selected = [setup for setup in setups if setup.answer_run]
+    if not selected or len(set(names)) != len(names):
+        raise ValueError("Select distinct setups that support answer evaluation")
+    return selected
+
+
+def run_answer_evaluation(settings: Settings, setup_names: Sequence[str], client: Anthropic) -> int:
+    setups = _answer_setups(setup_names)
+    evaluation = load_evaluation_questions(settings)
+    provenance = _benchmark_provenance(evaluation)
+    revision = _git_revision()
+    prompt_digest = hashlib.sha256(ANSWER_SYSTEM_PROMPT.encode("utf-8")).hexdigest()
+    directory = settings.results_dir / "answers"
+    directory.mkdir(parents=True, exist_ok=True)
+
+    for setup in setups:
+        records_path = settings.results_dir / "runs" / f"{setup.name}.jsonl"
+        records, _, _, retrieval_digest = _read_setup(
+            records_path, setup, evaluation.for_answers, provenance
+        )
+        output = directory / f"{setup.name}.jsonl"
+        print(f"{setup.name}: generating {len(evaluation.for_answers)} answers", flush=True)
+        with TemporaryDirectory(dir=directory) as staging:
+            staged = Path(staging) / output.name
+            summary = run_answers(client, setup.name, evaluation.for_answers, records, staged)
+            manifest = {
+                "summary": asdict(summary),
+                "answers_sha256": hashlib.sha256(staged.read_bytes()).hexdigest(),
+                "retrieval_sha256": retrieval_digest,
+                "questions_sha256": provenance["questions_sha256"],
+                "answer_model": ANSWER_MODEL,
+                "prompt_sha256": prompt_digest,
+                "repo_commit": revision,
+            }
+            staged.replace(output)
+            write_manifest(output.with_suffix(".meta.json"), manifest)
+        print(
+            f"{setup.name}: {summary.answered} answered, {summary.refused} refused, "
+            f"{summary.failed} failed",
+            flush=True,
+        )
+    return 0
 
 
 def _combined_manifest(manifests: dict[str, dict], runs_per_setup: dict[str, int]) -> dict:

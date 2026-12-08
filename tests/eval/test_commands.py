@@ -320,3 +320,35 @@ def test_report_rejects_stale_metadata_after_a_partial_write(settings):
         records.write("\n")
     with pytest.raises(ValueError, match="S2"):
         run_report(settings)
+
+
+def test_answer_evaluation_uses_verified_saved_retrieval(settings, monkeypatch):
+    from ers.eval.answers import AnswerOutput
+    from ers.eval.commands import run_answer_evaluation
+
+    calls = []
+    assert run(settings, ["S1", "S2-cpu"], FakeAdmin(calls), FakePipeline(calls), runs=1) == 0
+    saved_calls = tuple(calls)
+
+    def answer(client, question, sections):
+        assert sections == [{"document_id": "a", "title": "Title", "content": "Body"}]
+        return AnswerOutput(f"{question} [1]", 10, 2, "end_turn")
+
+    monkeypatch.setattr("ers.eval.answers.generate_answer", answer)
+    assert run_answer_evaluation(settings, ["S1", "S2-cpu"], object()) == 0
+    assert tuple(calls) == saved_calls
+    target = settings.results_dir / "answers"
+    assert sorted(path.name for path in target.iterdir()) == ["S1.jsonl", "S1.meta.json"]
+    rows = [
+        json.loads(line) for line in (target / "S1.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [row["question_id"] for row in rows] == ["q", "z"]
+    assert [row["document_ids"] for row in rows] == [["a"], ["a"]]
+    meta = json.loads((target / "S1.meta.json").read_text(encoding="utf-8"))
+    recorded = settings.results_dir / "runs" / "S1.meta.json"
+    assert (
+        meta["retrieval_sha256"]
+        == json.loads(recorded.read_text(encoding="utf-8"))["records_sha256"]
+    )
+    assert meta["summary"]["answered"] == 2
+    assert meta["summary"]["input_tokens"] == 20
