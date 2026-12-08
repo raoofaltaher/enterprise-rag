@@ -123,6 +123,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     report = commands.add_parser("report", help="Write the saved benchmark results")
     report.set_defaults(handler=_report)
+
+    leak_check = commands.add_parser("leak-check", help="Check release files and Git history")
+    leak_check.add_argument("--words", type=Path, required=True)
+    leak_check.add_argument("--repo", type=Path, default=Path.cwd())
+    leak_check.set_defaults(handler=_leak_check)
     return parser
 
 
@@ -287,6 +292,21 @@ def _report(_: argparse.Namespace) -> int:
     from ers.eval.commands import run_report
 
     return run_report(load_settings(require_onyx=False))
+
+
+def _leak_check(args: argparse.Namespace) -> int:
+    from ers.leakcheck import find_leaks, read_terms
+
+    terms = read_terms(args.words)
+    if not terms:
+        raise ValueError("The word list has no terms")
+    hits = find_leaks(args.repo, terms)
+    for hit in hits:
+        location = hit.where if hit.line is None else f"{hit.where}:{hit.line}"
+        print(location)
+    if not hits:
+        print("no leaks found")
+    return int(bool(hits))
 
 
 def main(argv: list[str] | None = None) -> int:
