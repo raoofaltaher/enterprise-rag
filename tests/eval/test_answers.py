@@ -110,7 +110,9 @@ def test_user_message_numbers_passages():
 
 
 def test_text_blocks_only():
-    assert generate_answer(FakeClient(response()), "question", []).text == "A [1]"
+    message = response()
+    message.content.insert(1, SimpleNamespace(type="thinking", thinking="private reasoning"))
+    assert generate_answer(FakeClient(message), "question", []).text == "A [1]"
 
 
 def test_refusal_counted(tmp_path):
